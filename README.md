@@ -27,11 +27,16 @@ Katman sistem tepsisinde uyur. `Ctrl + Alt + T` tuşlarına bastığınızda ekr
 
 ```
 src/
-├── main.rs        # Giriş noktası, tepsi simgesi, global kısayollar, mesaj döngüsü
+├── main.rs        # Giriş noktası, global kısayollar, Win32 mesaj döngüsü
 ├── capture.rs     # Ekran görüntüsünü doğrudan RAM'e alma (GDI, diske yazmadan)
+├── gdi.rs         # GDI kaynakları (DC, DIB, font, fırça) için RAII sarmalayıcılar
 ├── ocr.rs         # Windows.Media.Ocr ile metin + (x, y, w, h) koordinatları
 ├── translator.rs  # Translator trait'i, gömülü EN→TR sözlük, bellek içi önbellek
-└── overlay.rs     # Çerçevesiz, şeffaf, her zaman üstte, click-through pencere
+├── overlay.rs     # Çerçevesiz, şeffaf, her zaman üstte, click-through pencere
+├── pipeline.rs    # Arka plan işçi iş parçacığı (yakala → OCR → çevir)
+└── tray.rs        # Sistem tepsisi simgesi ve menüsü
+data/
+└── en_tr.txt      # .exe içine gömülen EN→TR arayüz ve teknik terimler sözlüğü
 ```
 
 ```
@@ -70,7 +75,7 @@ cargo build --release
 ## 🗺️ Yol Haritası
 
 - [x] **Aşama 1:** Proje iskeleti ve açık kaynak dosyaları
-- [ ] **Aşama 2:** Çekirdek MVP (capture, ocr, translator, overlay, main)
+- [x] **Aşama 2:** Çekirdek MVP (capture, ocr, translator, overlay, main)
 - [ ] **Aşama 3:** Release derleme, test ve dil paketi kontrolü
 - [ ] **V2:** CPU üzerinde INT8 NMT (`ct2rs` / `ort`) veya genişletilmiş sözlük (`fst` / SQLite)
 - [ ] **V2:** Çoklu monitör ve DPI iyileştirmeleri, yapılandırılabilir kısayollar
