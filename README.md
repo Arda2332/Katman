@@ -34,6 +34,7 @@ src/
 ├── translator.rs  # Translator trait'i, gömülü EN→TR sözlük, bellek içi önbellek
 ├── overlay.rs     # Çerçevesiz, şeffaf, her zaman üstte, click-through pencere
 ├── pipeline.rs    # Arka plan işçi iş parçacığı (yakala → OCR → çevir)
+├── setup.rs       # Eksik Windows OCR paketini algılama ve tek tıkla (UAC) kurma
 └── tray.rs        # Sistem tepsisi simgesi ve menüsü
 data/
 └── en_tr.txt      # .exe içine gömülen EN→TR arayüz ve teknik terimler sözlüğü
@@ -76,8 +77,9 @@ cargo build --release
 
 - [x] **Aşama 1:** Proje iskeleti ve açık kaynak dosyaları
 - [x] **Aşama 2:** Çekirdek MVP (capture, ocr, translator, overlay, main)
-- [ ] **Aşama 3:** Release derleme, test ve dil paketi kontrolü
-- [ ] **V2:** CPU üzerinde INT8 NMT (`ct2rs` / `ort`) veya genişletilmiş sözlük (`fst` / SQLite)
+- [x] **Aşama 3:** Release derleme, test ve dil paketi kontrolü
+- [x] **Adım 4A:** Otomatik `en-US` OCR kurulumu (`setup.rs`), genişletilmiş sözlük ve yarı-çeviri koruması
+- [ ] **Adım 4B:** CPU üzerinde portable ONNX NMT (`ort`) + tepsi menüsünden tek tıkla model indirme
 - [ ] **V2:** Çoklu monitör ve DPI iyileştirmeleri, yapılandırılabilir kısayollar
 
 ## 🤝 Katkı

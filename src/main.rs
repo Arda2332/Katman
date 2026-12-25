@@ -30,6 +30,7 @@ mod gdi;
 mod ocr;
 mod overlay;
 mod pipeline;
+mod setup;
 mod translator;
 mod tray;
 
@@ -76,6 +77,8 @@ fn run() -> Result<()> {
     }
 
     let mut app = App::new()?;
+    // İlk açılışta en-US OCR paketi yoksa kullanıcıya tek tıkla kurulum öner.
+    setup::ensure_ocr_interactive(pipeline::OCR_LANGUAGE, false);
     log!("hazır — Ctrl+Alt+T ile çevir, Esc ile gizle");
     app.run_message_loop()
 }
@@ -172,6 +175,8 @@ impl App {
                 self.start_translation();
             } else if event.id == self.tray.hide_id {
                 self.dismiss();
+            } else if event.id == self.tray.install_components_id {
+                setup::ensure_ocr_interactive(pipeline::OCR_LANGUAGE, true);
             } else if event.id == self.tray.quit_id {
                 self.quit = true;
             }
@@ -189,6 +194,11 @@ impl App {
     fn start_translation(&mut self) {
         if self.job_running {
             log!("önceki çeviri sürüyor, istek yok sayıldı");
+            return;
+        }
+
+        if !setup::is_ocr_ready(pipeline::OCR_LANGUAGE) {
+            setup::ensure_ocr_interactive(pipeline::OCR_LANGUAGE, false);
             return;
         }
 

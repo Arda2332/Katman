@@ -13,6 +13,7 @@ pub struct Tray {
     _icon: TrayIcon,
     pub translate_id: MenuId,
     pub hide_id: MenuId,
+    pub install_components_id: MenuId,
     pub quit_id: MenuId,
 }
 
@@ -20,11 +21,14 @@ impl Tray {
     pub fn new() -> Result<Self> {
         let translate = MenuItem::new("Ekranı çevir\tCtrl+Alt+T", true, None);
         let hide = MenuItem::new("Katmanı gizle\tEsc", true, None);
+        let install_components = MenuItem::new("Eksik Bileşenleri Kur (OCR)", true, None);
         let quit = MenuItem::new("Çıkış", true, None);
 
         let menu = Menu::new();
         menu.append(&translate)?;
         menu.append(&hide)?;
+        menu.append(&PredefinedMenuItem::separator())?;
+        menu.append(&install_components)?;
         menu.append(&PredefinedMenuItem::separator())?;
         menu.append(&quit)?;
 
@@ -45,6 +49,7 @@ impl Tray {
             _icon: tray,
             translate_id: translate.id().clone(),
             hide_id: hide.id().clone(),
+            install_components_id: install_components.id().clone(),
             quit_id: quit.id().clone(),
         })
     }

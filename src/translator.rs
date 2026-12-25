@@ -20,6 +20,11 @@ const EMBEDDED_DICTIONARY: &str = include_str!("../data/en_tr.txt");
 /// Önbellekte tutulacak en fazla satır sayısı (aşılınca önbellek sıfırlanır).
 const DEFAULT_CACHE_CAPACITY: usize = 2048;
 
+/// Çok kelimeli satırlarda yarı-Türkçe/yarı-İngilizce ("Tarzanca") bozuk
+/// çeviriyi önlemek için gereken en düşük kelime eşleşme yüzdesi.
+/// Bu oranın altındaki satırlar sözlük modunda bozulmadan bırakılır (`None`).
+const MIN_COVERAGE_PERCENT: usize = 75;
+
 /// Tüm çeviri arka uçlarının uyguladığı ortak arayüz.
 ///
 /// `Send`: çeviri, kullanıcı arayüzünü dondurmamak için işçi iş parçacığında yapılır.
@@ -105,10 +110,16 @@ impl DictionaryTranslator {
     }
 
     /// Satırı kelimelere ayırıp en uzun ifade önce olacak şekilde çevirir.
+    ///
+    /// Çok kelimeli satırlarda harf içeren kelimelerin en az
+    /// [`MIN_COVERAGE_PERCENT`]'i eşleşmezse `None` döner; böylece yarı Türkçe /
+    /// yarı İngilizce bozuk cümleler yerine satır korunur (ve V2'de NMT'ye
+    /// düşebilir).
     fn translate_tokens(&self, text: &str) -> Option<String> {
         let tokens = tokenize(text);
         let mut out = String::with_capacity(text.len() + 16);
-        let mut hits = 0usize;
+        let mut total_alpha_words = 0usize;
+        let mut translated_alpha_words = 0usize;
         let mut i = 0;
 
         'tokens: while i < tokens.len() {
@@ -126,23 +137,46 @@ impl DictionaryTranslator {
                 };
                 let span: String = tokens[i..=end].iter().map(|t| t.text).collect();
                 if let Some(tr) = self.lookup(&normalize_key(&span)) {
+                    let alpha_in_span = tokens[i..=end]
+                        .iter()
+                        .filter(|t| t.is_word && has_alpha(t.text))
+                        .count();
+                    total_alpha_words += alpha_in_span;
+                    translated_alpha_words += alpha_in_span;
                     out.push_str(&apply_case(&span, tr));
-                    hits += 1;
                     i = end + 1;
                     continue 'tokens;
                 }
             }
 
-            if let Some(tr) = self.lookup_plural(&token.text.to_lowercase()) {
-                out.push_str(&apply_case(token.text, &tr));
-                hits += 1;
-            } else {
-                out.push_str(token.text);
+            let is_alpha = has_alpha(token.text);
+            if is_alpha {
+                total_alpha_words += 1;
             }
+
+            if is_alpha {
+                if let Some(tr) = self.lookup_plural(&token.text.to_lowercase()) {
+                    out.push_str(&apply_case(token.text, &tr));
+                    translated_alpha_words += 1;
+                    i += 1;
+                    continue;
+                }
+            }
+
+            out.push_str(token.text);
             i += 1;
         }
 
-        (hits > 0).then_some(out)
+        if translated_alpha_words == 0 {
+            return None;
+        }
+        if total_alpha_words >= 2
+            && translated_alpha_words * 100 < total_alpha_words * MIN_COVERAGE_PERCENT
+        {
+            return None;
+        }
+
+        Some(out)
     }
 }
 
@@ -223,6 +257,10 @@ struct Token<'a> {
 
 fn is_word_char(c: char) -> bool {
     c.is_alphanumeric() || c == '\'' || c == '’'
+}
+
+fn has_alpha(text: &str) -> bool {
+    text.chars().any(char::is_alphabetic)
 }
 
 /// Metni kelime ve ayraç parçalarına böler; birleştirilince orijinali verir.
@@ -402,7 +440,7 @@ mod tests {
     #[test]
     fn embedded_dictionary_loads() {
         let d = dict();
-        assert!(d.len() > 300, "sözlük çok küçük: {}", d.len());
+        assert!(d.len() > 600, "sözlük çok küçük: {}", d.len());
         assert!(d.max_phrase_words >= 3);
     }
 
@@ -429,8 +467,26 @@ mod tests {
         let mut d = dict();
         assert_eq!(
             d.translate("Click Save Changes now").as_deref(),
-            Some("Tıkla Değişiklikleri Kaydet now")
+            Some("Tıkla Değişiklikleri Kaydet şimdi")
         );
+    }
+
+    #[test]
+    fn rejects_partial_broken_sentences() {
+        let mut d = dict();
+        // Düşük kapsama: yarı Türkçe yarı İngilizce "Tarzanca" üretmek yerine None dönmeli.
+        assert_eq!(
+            d.translate("Press Save to keep your important document safe forever"),
+            None
+        );
+        assert_eq!(d.translate("Unknown Widget Settings"), None);
+    }
+
+    #[test]
+    fn numbers_do_not_penalize_ui_labels() {
+        let mut d = dict();
+        assert_eq!(d.translate("Layer 1").as_deref(), Some("Katman 1"));
+        assert_eq!(d.translate("Opacity 80%").as_deref(), Some("Opaklık 80%"));
     }
 
     #[test]

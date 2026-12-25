@@ -147,6 +147,14 @@ fn line_to_block(line: &OcrLine) -> Result<Option<TextBlock>> {
     }))
 }
 
+/// Belirli bir dil etiketi (ör. `"en-US"`) için Windows OCR paketinin
+/// yüklü olup olmadığını kontrol eder.
+pub fn is_language_installed(language_tag: &str) -> Result<bool> {
+    let language = Language::CreateLanguage(&HSTRING::from(language_tag))
+        .with_context(|| format!("Geçersiz dil etiketi: {language_tag}"))?;
+    Ok(OcrEngine::IsLanguageSupported(&language)?)
+}
+
 /// Sistemde yüklü OCR dillerini virgülle ayrılmış olarak döndürür.
 pub fn available_languages() -> Result<String> {
     let tags: Vec<String> = OcrEngine::AvailableRecognizerLanguages()?
