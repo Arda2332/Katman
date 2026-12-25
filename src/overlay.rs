@@ -1,14 +1,18 @@
 //! Overlay: çerçevesiz, her zaman üstte, şeffaf ve tıklamaları arkaya geçiren pencere.
 //!
 //! Pencere stilleri:
-//! - `WS_EX_LAYERED`     : piksel başına alfa ile yarı saydam çizim (`UpdateLayeredWindow`)
+//! - `WS_EX_LAYERED`     : piksel başına alfa ile çizim (`UpdateLayeredWindow`)
 //! - `WS_EX_TRANSPARENT` : fare olaylarını alttaki pencereye geçirir (click-through)
 //! - `WS_EX_TOPMOST`     : her zaman üstte
 //! - `WS_EX_NOACTIVATE`  : odağı asla çalmaz → klavye alttaki programda kalır
 //! - `WS_EX_TOOLWINDOW`  : görev çubuğunda / Alt+Tab'da görünmez
 //!
-//! Ayrıca `WDA_EXCLUDEFROMCAPTURE` ile pencere ekran yakalamalarından hariç
-//! tutulur; böylece overlay açıkken yeniden çeviri yapılabilir.
+//! Görsel tasarım ve keskinlik:
+//! - Kutu arka planı `#14161A` (%97 opak, `alpha = 248`) + 1 px `#2E3440` kenarlık
+//!   ve 5 px yumuşatılmış yuvarlatılmış köşeler: alttaki İngilizce metni tamamen kapatır.
+//! - Yazılar `#F3F4F6` renginde, Windows ClearType alt-piksel keskinliğiyle
+//!   (`CLEARTYPE_QUALITY`) doğrudan opak kutu üzerine çizilir; çift premultiply
+//!   yapılmadığı için jilet gibi net görünür ve GPU kullanmaz.
 
 use anyhow::{bail, Context, Result};
 use windows::core::{w, PCWSTR};
@@ -17,11 +21,12 @@ use windows::Win32::Foundation::{
     RECT, SIZE, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
-    DrawTextW, FillRect, GdiFlush, SetBkMode, SetTextColor, AC_SRC_ALPHA, AC_SRC_OVER,
+    DrawTextW, GdiFlush, MonitorFromPoint, SetBkMode, SetTextColor, AC_SRC_ALPHA, AC_SRC_OVER,
     BLENDFUNCTION, DT_CALCRECT, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER,
-    HDC, TRANSPARENT,
+    HDC, MONITOR_DEFAULTTOPRIMARY, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, SetWindowDisplayAffinity,
     SetWindowPos, ShowWindow, UpdateLayeredWindow, HMENU, HTTRANSPARENT, HWND_TOPMOST,
@@ -36,14 +41,38 @@ use crate::gdi::{rgb, DibSection, GdiObject, MemoryDc, ScreenDc, SelectGuard};
 /// İşçi iş parçacığı işini bitirdiğinde ana döngüyü uyandırmak için gönderilen mesaj.
 pub const WM_KATMAN_JOB_DONE: u32 = WM_APP + 1;
 
+/// Gelişmiş NMT modeli indirilip hazır olduğunda ana döngüye gönderilen mesaj.
+pub const WM_KATMAN_MODEL_READY: u32 = WM_APP + 2;
+
+/// `WH_MOUSE_LL` kancasından gelen kaydırma bildirimi.
+pub const WM_KATMAN_MOUSE_SCROLL: u32 = WM_APP + 3;
+
+/// `WH_MOUSE_LL` kancasından gelen tıklama bildirimi.
+pub const WM_KATMAN_MOUSE_CLICK: u32 = WM_APP + 4;
+
 const CLASS_NAME: PCWSTR = w!("KatmanOverlayWindow");
 
-/// Kutu arka planı (gri ton; alfa hesabı tek kanal üzerinden yapılır).
-const BOX_GRAY: u8 = 24;
-/// Kutu arka planının opaklığı (0–255). Metin her zaman tam opaktır.
-const BOX_ALPHA: u32 = 215;
-const MIN_FONT_PX: i32 = 11;
-const MAX_FONT_PX: i32 = 64;
+/// Kutu arka plan rengi: modern mat koyu `#14161A`.
+const BG_R: u8 = 0x14;
+const BG_G: u8 = 0x16;
+const BG_B: u8 = 0x1A;
+
+/// İnce 1 px kenarlık rengi: `#2E3440`.
+const BORDER_R: u8 = 0x2E;
+const BORDER_G: u8 = 0x34;
+const BORDER_B: u8 = 0x40;
+
+/// Yüksek kontrastlı metin rengi: `#F3F4F6`.
+const TEXT_R: u8 = 0xF3;
+const TEXT_G: u8 = 0xF4;
+const TEXT_B: u8 = 0xF6;
+
+/// Kutu arka plan opaklığı (248 / 255 ≈ %97): alttaki orijinal yazıyı tamamen kapatır.
+const BOX_ALPHA: u8 = 248;
+
+/// 96 DPI (100% ölçek) için taban minimum font boyutu; yüksek DPI'da orantılı büyür.
+const BASE_MIN_FONT_PX: f32 = 14.0;
+const MAX_FONT_PX: i32 = 72;
 
 /// Overlay üzerinde çizilecek tek bir çeviri kutusu.
 #[derive(Debug, Clone)]
@@ -108,7 +137,7 @@ impl Overlay {
         self.excluded_from_capture
     }
 
-    /// Çevirileri `area` (ekran koordinatları) üzerine çizer ve pencereyi gösterir.
+    /// Çevirileri `area` (fiziksel ekran koordinatları) üzerine çizer ve pencereyi gösterir.
     pub fn show(&mut self, area: ScreenRect, blocks: &[OverlayBlock]) -> Result<()> {
         self.update_surface(area, blocks)?;
         unsafe {
@@ -127,6 +156,17 @@ impl Overlay {
         Ok(())
     }
 
+    /// Kaydırma sırasında eski/bayat kutuları anında gizler; yüzeyi küçültmez
+    /// (kısa süre sonra yeniden çizileceği için hızlıdır).
+    pub fn hide_visual_only(&mut self) {
+        if self.visible {
+            unsafe {
+                let _ = ShowWindow(self.hwnd, SW_HIDE);
+            }
+            self.visible = false;
+        }
+    }
+
     /// Pencereyi gizler ve katman yüzeyini 1×1'e küçülterek belleği bırakır.
     pub fn hide(&mut self) -> Result<()> {
         unsafe {
@@ -136,7 +176,8 @@ impl Overlay {
         self.update_surface(ScreenRect { x: 0, y: 0, width: 1, height: 1 }, &[])
     }
 
-    /// Bellekte BGRA bir tuval oluşturur, kutuları çizer ve pencereye aktarır.
+    /// Bellekte fiziksel 1:1 BGRA tuval oluşturur, kutuları ve ClearType
+    /// yazıları çizer ve `UpdateLayeredWindow` ile pencereye aktarır.
     fn update_surface(&self, area: ScreenRect, blocks: &[OverlayBlock]) -> Result<()> {
         let screen = ScreenDc::acquire()?;
         let memory = MemoryDc::compatible_with(screen.raw())?;
@@ -146,18 +187,29 @@ impl Overlay {
         let _selected = SelectGuard::new(memory.raw(), dib.as_gdi_object());
 
         if !blocks.is_empty() {
-            let brush = GdiObject::solid_brush(rgb(BOX_GRAY, BOX_GRAY, BOX_GRAY))?;
+            let dpi_scale = monitor_dpi(area) as f32 / 96.0;
+            let mut alpha_mask = vec![0u8; area.width as usize * area.height as usize];
+
             unsafe {
                 SetBkMode(memory.raw(), TRANSPARENT);
-                SetTextColor(memory.raw(), rgb(255, 255, 255));
+                SetTextColor(memory.raw(), rgb(TEXT_R, TEXT_G, TEXT_B));
             }
+
             for block in blocks {
-                draw_block(memory.raw(), &brush, area, block)?;
+                draw_block(
+                    memory.raw(),
+                    &mut dib,
+                    &mut alpha_mask,
+                    area,
+                    dpi_scale,
+                    block,
+                )?;
             }
+
             unsafe {
                 let _ = GdiFlush();
             }
-            premultiply_alpha(dib.pixels_mut());
+            finalize_layered_alpha(dib.pixels_mut(), &alpha_mask);
         }
 
         let dst = POINT { x: area.x, y: area.y };
@@ -217,26 +269,58 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
     }
 }
 
-/// Tek bir çeviri kutusunu çizer. Metin orijinal genişliğe sığmazsa font
-/// küçültülür; yine de sığmazsa kutu sağa doğru genişletilir.
-fn draw_block(dc: HDC, brush: &GdiObject, area: ScreenRect, block: &OverlayBlock) -> Result<()> {
+/// Hedef monitörün gerçek fiziksel DPI değerini döndürür (96 = %100, 120 = %125, 144 = %150).
+fn monitor_dpi(area: ScreenRect) -> u32 {
+    unsafe {
+        let center = POINT {
+            x: area.x + area.width / 2,
+            y: area.y + area.height / 2,
+        };
+        let monitor = MonitorFromPoint(center, MONITOR_DEFAULTTOPRIMARY);
+        let (mut dpi_x, mut dpi_y) = (96u32, 96u32);
+        if GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y).is_ok()
+            && dpi_y >= 96
+        {
+            dpi_y
+        } else {
+            96
+        }
+    }
+}
+
+/// Tek bir çeviri kutusunu çizer:
+/// 1) Yuvarlatılmış mat koyu arka plan + 1 px kenarlık (`dib` + `alpha_mask`),
+/// 2) Otomatik genişleyen kutu içine ClearType keskinlikte `#F3F4F6` metin.
+fn draw_block(
+    dc: HDC,
+    dib: &mut DibSection,
+    alpha_mask: &mut [u8],
+    area: ScreenRect,
+    dpi_scale: f32,
+    block: &OverlayBlock,
+) -> Result<()> {
     let r = block.rect;
     let mut text: Vec<u16> = block.text.encode_utf16().collect();
     if text.is_empty() || r.width <= 0 || r.height <= 0 {
         return Ok(());
     }
 
-    let pad = (r.height / 6).clamp(2, 8);
-    let initial_px = ((r.height as f32) * 0.95).round() as i32;
-    let mut font_px = initial_px.clamp(MIN_FONT_PX, MAX_FONT_PX);
+    let min_font_px = (BASE_MIN_FONT_PX * dpi_scale).round() as i32;
+    let pad_x = (6.0 * dpi_scale).round().clamp(4.0, 12.0) as i32;
+    let pad_y = (5.0 * dpi_scale).round().clamp(4.0, 10.0) as i32;
+    let radius = (5.0 * dpi_scale).clamp(4.0, 8.0);
+
+    let initial_px = ((r.height as f32) * 1.05).round() as i32;
+    let mut font_px = initial_px.clamp(min_font_px, MAX_FONT_PX);
     let mut font = GdiObject::ui_font(font_px)?;
     let (mut text_w, mut text_h) = measure(dc, &font, &mut text);
 
-    // Orantılı tek adımda küçült (en fazla %30).
-    if text_w > r.width {
-        let min_px = (font_px * 7 / 10).max(MIN_FONT_PX);
-        let fitted = (font_px as i64 * r.width as i64 / text_w.max(1) as i64) as i32;
-        let new_px = fitted.clamp(min_px, font_px);
+    // Kutu, Türkçe metin uzunsa otomatik genişler; yalnızca tüm ekran genişliğini
+    // aşacak kadar uzun satırlarda fontu orantılı küçültürüz.
+    let max_text_w = (area.width - pad_x * 2 - 4).max(16);
+    if text_w > max_text_w && font_px > min_font_px {
+        let fitted = (font_px as i64 * max_text_w as i64 / text_w.max(1) as i64) as i32;
+        let new_px = fitted.clamp(min_font_px, font_px);
         if new_px < font_px {
             font_px = new_px;
             font = GdiObject::ui_font(font_px)?;
@@ -244,21 +328,32 @@ fn draw_block(dc: HDC, brush: &GdiObject, area: ScreenRect, block: &OverlayBlock
         }
     }
 
-    let box_w = (r.width.max(text_w) + pad * 2).min(area.width);
-    let box_h = (r.height.max(text_h) + pad).min(area.height);
-    let left = (r.x - pad).clamp(0, area.width - box_w);
+    let box_w = (r.width.max(text_w) + pad_x * 2).min(area.width);
+    let box_h = (r.height.max(text_h) + pad_y * 2).min(area.height);
+    let left = (r.x - pad_x).clamp(0, area.width - box_w);
     let top = (r.y - (box_h - r.height) / 2).clamp(0, area.height - box_h);
-    let box_rect = RECT { left, top, right: left + box_w, bottom: top + box_h };
 
+    // Önceki GDI yazımlarının tampona düştüğünden emin olup yuvarlatılmış kutuyu çiz.
     unsafe {
-        FillRect(dc, &box_rect, brush.as_brush());
+        let _ = GdiFlush();
     }
+    paint_rounded_box(
+        dib.pixels_mut(),
+        alpha_mask,
+        area.width as usize,
+        area.height as usize,
+        left,
+        top,
+        box_w,
+        box_h,
+        radius,
+    );
 
     let _font = SelectGuard::new(dc, font.raw());
     let mut text_rect = RECT {
-        left: left + pad,
+        left: left + pad_x,
         top,
-        right: left + box_w - pad,
+        right: left + box_w - pad_x,
         bottom: top + box_h,
     };
     unsafe {
@@ -272,6 +367,72 @@ fn draw_block(dc: HDC, brush: &GdiObject, area: ScreenRect, block: &OverlayBlock
     Ok(())
 }
 
+/// Yumuşatılmış (antialiased) yuvarlatılmış dikdörtgen arka plan + 1 px kenarlık çizer.
+#[allow(clippy::too_many_arguments)]
+fn paint_rounded_box(
+    pixels: &mut [u8],
+    alpha_mask: &mut [u8],
+    canvas_w: usize,
+    canvas_h: usize,
+    left: i32,
+    top: i32,
+    width: i32,
+    height: i32,
+    radius: f32,
+) {
+    let x0 = left.max(0) as usize;
+    let y0 = top.max(0) as usize;
+    let x1 = (left + width).min(canvas_w as i32) as usize;
+    let y1 = (top + height).min(canvas_h as i32) as usize;
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+
+    let half_w = (x1 - x0) as f32 * 0.5;
+    let half_h = (y1 - y0) as f32 * 0.5;
+    let cx = x0 as f32 + half_w;
+    let cy = y0 as f32 + half_h;
+    let r = radius.min(half_w).min(half_h);
+    let inner_w = half_w - r;
+    let inner_h = half_h - r;
+
+    for y in y0..y1 {
+        let py = (y as f32 + 0.5 - cy).abs() - inner_h;
+        let row_offset = y * canvas_w;
+        for x in x0..x1 {
+            let px = (x as f32 + 0.5 - cx).abs() - inner_w;
+            // İşaretli uzaklık (SDF): <= 0 kutu içi, 0..-1 arası 1 px kenarlık.
+            let qx = px.max(0.0);
+            let qy = py.max(0.0);
+            let sdf = (qx * qx + qy * qy).sqrt() + px.max(py).min(0.0) - r;
+
+            if sdf >= 0.5 {
+                continue;
+            }
+            let cov = (0.5 - sdf).clamp(0.0, 1.0);
+            let box_a = (cov * BOX_ALPHA as f32).round() as u8;
+            if box_a == 0 {
+                continue;
+            }
+
+            let idx = row_offset + x;
+            let p = idx * 4;
+            let is_border = sdf > -1.2;
+            if is_border {
+                pixels[p] = BORDER_B;
+                pixels[p + 1] = BORDER_G;
+                pixels[p + 2] = BORDER_R;
+            } else {
+                pixels[p] = BG_B;
+                pixels[p + 1] = BG_G;
+                pixels[p + 2] = BG_R;
+            }
+            pixels[p + 3] = 0;
+            alpha_mask[idx] = alpha_mask[idx].max(box_a);
+        }
+    }
+}
+
 /// Metnin verilen fontla piksel boyutunu ölçer.
 fn measure(dc: HDC, font: &GdiObject, text: &mut [u16]) -> (i32, i32) {
     let _font = SelectGuard::new(dc, font.raw());
@@ -282,25 +443,36 @@ fn measure(dc: HDC, font: &GdiObject, text: &mut [u16]) -> (i32, i32) {
     (rc.right - rc.left, rc.bottom - rc.top)
 }
 
-/// GDI alfa kanalını yok sayar; çizimden sonra pikselleri önceden çarpılmış
-/// (premultiplied) BGRA'ya dönüştürürüz.
+/// GDI ClearType ile `#14161A` üzerine çizilen pikselleri `UpdateLayeredWindow`
+/// için doğru premultiplied BGRA biçimine dönüştürür.
 ///
-/// - Hiç dokunulmamış pikseller (0,0,0) tamamen saydam kalır.
-/// - Kutu arka planı `BOX_ALPHA` opaklığında olur.
-/// - Beyaz metin pikselleri, kenar yumuşatma oranına göre tam opaklığa yaklaşır.
-fn premultiply_alpha(pixels: &mut [u8]) {
-    let bg = BOX_GRAY as u32;
-    for px in pixels.chunks_exact_mut(4) {
-        let (b, g, r) = (px[0] as u32, px[1] as u32, px[2] as u32);
-        if b | g | r == 0 {
+/// - Kutu dışındaki pikseller (`mask == 0`) tamamen saydam kalır.
+/// - Kutu içindeki metin pikselleri (`#14161A` ve `#2E3440` dışındaki tüm
+///   ClearType alt-pikselleri) **tam opak (`alpha = 255`)** bırakılır; böylece
+///   yazı kenarları karartılmaz veya bulanıklaşmaz.
+/// - Saf arka plan ve kenarlık pikselleri `alpha_mask` değerine göre premultiply edilir.
+fn finalize_layered_alpha(pixels: &mut [u8], alpha_mask: &[u8]) {
+    for (px, &mask_a) in pixels.chunks_exact_mut(4).zip(alpha_mask.iter()) {
+        if mask_a == 0 {
+            px[0] = 0;
+            px[1] = 0;
+            px[2] = 0;
+            px[3] = 0;
             continue;
         }
-        let value = b.max(g).max(r);
-        let coverage = value.saturating_sub(bg) * 255 / (255 - bg);
-        let alpha = BOX_ALPHA + (255 - BOX_ALPHA) * coverage / 255;
-        px[0] = (b * alpha / 255) as u8;
-        px[1] = (g * alpha / 255) as u8;
-        px[2] = (r * alpha / 255) as u8;
-        px[3] = alpha as u8;
+
+        let is_bg_or_border = (px[0] == BG_B && px[1] == BG_G && px[2] == BG_R)
+            || (px[0] == BORDER_B && px[1] == BORDER_G && px[2] == BORDER_R);
+
+        if mask_a == BOX_ALPHA && !is_bg_or_border {
+            // ClearType ile çizilmiş metin pikseli: tam opak, RGB değerine dokunma!
+            px[3] = 255;
+        } else {
+            let a = mask_a as u32;
+            px[0] = ((px[0] as u32 * a + 127) / 255) as u8;
+            px[1] = ((px[1] as u32 * a + 127) / 255) as u8;
+            px[2] = ((px[2] as u32 * a + 127) / 255) as u8;
+            px[3] = mask_a;
+        }
     }
 }

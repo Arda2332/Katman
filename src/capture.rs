@@ -33,6 +33,48 @@ pub struct Frame {
     pub pixels: Vec<u8>,
 }
 
+impl Frame {
+    /// Ekran içeriğinin değişip değişmediğini ~1 ms'de anlamak için hızlı
+    /// ızgara örneklemeli (strided) 64-bit FNV-1a parmak izi hesaplar.
+    pub fn fingerprint(&self) -> u64 {
+        let w = self.area.width.max(0) as usize;
+        let h = self.area.height.max(0) as usize;
+        if w == 0 || h == 0 || self.pixels.len() < w * h * 4 {
+            return 0;
+        }
+
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        let prime: u64 = 0x0100_0000_01b3;
+
+        hash ^= w as u64;
+        hash = hash.wrapping_mul(prime);
+        hash ^= h as u64;
+        hash = hash.wrapping_mul(prime);
+
+        // 1920x1080 için ~16.200 piksel örnekler (< 0.5 ms); en küçük arayüz değişimini yakalar.
+        let step_y = (h / 135).max(1);
+        let step_x = (w / 120).max(1);
+
+        let mut y = 0;
+        while y < h {
+            let row = y * w * 4;
+            let mut x = 0;
+            while x < w {
+                let i = row + x * 4;
+                // B, G, R kanallarını tek 32-bit sözcükte paketle.
+                let bgr = (self.pixels[i] as u64)
+                    | ((self.pixels[i + 1] as u64) << 8)
+                    | ((self.pixels[i + 2] as u64) << 16);
+                hash ^= bgr;
+                hash = hash.wrapping_mul(prime);
+                x += step_x;
+            }
+            y += step_y;
+        }
+        hash
+    }
+}
+
 /// Ön plandaki pencerenin bulunduğu monitörün ekran dikdörtgenini döndürür.
 pub fn active_monitor_rect() -> Result<ScreenRect> {
     unsafe {
@@ -90,4 +132,21 @@ pub fn capture(area: ScreenRect) -> Result<Frame> {
     }
 
     Ok(Frame { area, pixels })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frame_fingerprint_detects_pixel_change() {
+        let area = ScreenRect { x: 0, y: 0, width: 64, height: 64 };
+        let mut f1 = Frame { area, pixels: vec![40u8; 64 * 64 * 4] };
+        let f2 = Frame { area, pixels: vec![40u8; 64 * 64 * 4] };
+        assert_eq!(f1.fingerprint(), f2.fingerprint());
+
+        // Bir pikseli değiştir (0,0 örnekleme ızgarasındadır).
+        f1.pixels[0] = 200;
+        assert_ne!(f1.fingerprint(), f2.fingerprint());
+    }
 }

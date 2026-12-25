@@ -26,14 +26,20 @@ macro_rules! log {
 }
 
 mod capture;
+mod diagnostics;
 mod gdi;
+mod models;
+mod mouse_hook;
+mod nmt;
 mod ocr;
 mod overlay;
 mod pipeline;
 mod setup;
+mod spm;
 mod translator;
 mod tray;
 
+use std::ffi::c_void;
 use std::sync::mpsc::{self, Receiver, Sender};
 
 use anyhow::{bail, Context, Result};
@@ -44,20 +50,46 @@ use tray_icon::TrayIconEvent;
 use windows::core::{w, HSTRING};
 use windows::Win32::Foundation::{GetLastError, BOOL, ERROR_ALREADY_EXISTS, HWND};
 use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcess, SetProcessWorkingSetSize};
+use windows::Win32::System::WinRT::{RoInitialize, RO_INIT_SINGLETHREADED};
 use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, GetMessageW, MessageBoxW, TranslateMessage, MB_ICONERROR,
-    MB_ICONINFORMATION, MB_OK, MSG,
+    DispatchMessageW, GetMessageW, KillTimer, MessageBoxW, SetTimer, TranslateMessage,
+    MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MSG, WM_TIMER,
 };
 
+use mouse_hook::MouseWatcher;
 use overlay::Overlay;
-use pipeline::{Job, JobResult};
+use pipeline::{Job, JobResult, Output};
 use translator::Translator;
 
+/// Debounce zamanlayıcı kimliği ve bekleme süreleri (ms).
+const TIMER_AUTO_REFRESH_ID: usize = 1;
+const SCROLL_DEBOUNCE_MS: u32 = 500;
+const CLICK_DEBOUNCE_MS: u32 = 800;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RefreshTrigger {
+    Manual,
+    Scroll,
+    Click,
+}
+
 fn main() {
+    diagnostics::install_panic_hook();
+
+    if std::env::args().any(|a| a == "--self-test") {
+        if let Err(err) = diagnostics::run_self_test() {
+            diagnostics::log_error("self-test", &err);
+            eprintln!("[self-test] HATA: {err:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
     if let Err(err) = run() {
+        diagnostics::log_error("main", &err);
         log!("ölümcül hata: {err:#}");
         show_message(&format!("{err:#}"), true);
         std::process::exit(1);
@@ -69,6 +101,9 @@ fn run() -> Result<()> {
     // Pencere oluşturulmadan önce çağrılmalı.
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        // Ana UI iş parçacığını STA olarak bir kez başlat (tray-icon, ShellExecuteExW ve
+        // senkron WinRT kontrolleri için güvenli; süreç bitene kadar açık kalır).
+        let _ = RoInitialize(RO_INIT_SINGLETHREADED);
     }
 
     if !acquire_single_instance()? {
@@ -87,10 +122,21 @@ fn run() -> Result<()> {
 struct App {
     overlay: Overlay,
     tray: tray::Tray,
+    mouse_watcher: MouseWatcher,
     hotkeys: GlobalHotKeyManager,
     hk_translate: HotKey,
     hk_dismiss: HotKey,
     dismiss_registered: bool,
+    /// Overlay oturumu aktif mi (`Ctrl+Alt+T` ile açıldı, `Esc` ile kapatılır).
+    session_active: bool,
+    /// Tepsi menüsündeki "Otomatik Yenileme" ayarı (varsayılan: açık).
+    auto_refresh_enabled: bool,
+    /// Zamanlayıcı dolunca tetiklenecek bekleyen yenileme türü.
+    pending_refresh: Option<RefreshTrigger>,
+    /// Bir iş sürerken gelen yenileme isteği (çakışmayı önlemek için tek kuyruk).
+    queued_refresh: Option<RefreshTrigger>,
+    /// Son çevrilen karenin piksel parmak izi (boş tıklama koruması).
+    last_fingerprint: Option<u64>,
     /// Boştayken `None`: Esc sonrası sözlük ve önbellek bellekten atılır.
     translator: Option<Box<dyn Translator>>,
     job_running: bool,
@@ -105,6 +151,7 @@ impl App {
     fn new() -> Result<Self> {
         let overlay = Overlay::new()?;
         let tray = tray::Tray::new()?;
+        let auto_refresh_enabled = tray.is_auto_refresh_enabled();
 
         let hotkeys = GlobalHotKeyManager::new().context("Global kısayol yöneticisi başlatılamadı")?;
         let hk_translate = HotKey::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::KeyT);
@@ -120,10 +167,16 @@ impl App {
         Ok(Self {
             overlay,
             tray,
+            mouse_watcher: MouseWatcher::new(),
             hotkeys,
             hk_translate,
             hk_dismiss,
             dismiss_registered: false,
+            session_active: false,
+            auto_refresh_enabled,
+            pending_refresh: None,
+            queued_refresh: None,
+            last_fingerprint: None,
             translator: None,
             job_running: false,
             generation: 0,
@@ -148,6 +201,19 @@ impl App {
                 DispatchMessageW(&msg);
             }
 
+            match msg.message {
+                overlay::WM_KATMAN_MODEL_READY => {
+                    // Yeni indirilen ONNX NMT modeli sonraki çeviride yüklensin.
+                    self.translator = None;
+                    self.tray.refresh_status(models::is_model_installed());
+                    log!("gelişmiş NMT modeli hazır; sonraki çeviride etkinleşecek");
+                }
+                overlay::WM_KATMAN_MOUSE_SCROLL => self.on_mouse_scroll(),
+                overlay::WM_KATMAN_MOUSE_CLICK => self.on_mouse_click(),
+                WM_TIMER if msg.wParam.0 == TIMER_AUTO_REFRESH_ID => self.on_refresh_timer(),
+                _ => {}
+            }
+
             self.pump_events();
             if self.quit {
                 break;
@@ -164,7 +230,7 @@ impl App {
                 continue;
             }
             if event.id == self.hk_translate.id() {
-                self.start_translation();
+                self.start_translation(RefreshTrigger::Manual);
             } else if event.id == self.hk_dismiss.id() {
                 self.dismiss();
             }
@@ -172,11 +238,15 @@ impl App {
 
         while let Ok(event) = MenuEvent::receiver().try_recv() {
             if event.id == self.tray.translate_id {
-                self.start_translation();
+                self.start_translation(RefreshTrigger::Manual);
             } else if event.id == self.tray.hide_id {
                 self.dismiss();
+            } else if event.id == self.tray.auto_refresh_id {
+                self.on_toggle_auto_refresh();
             } else if event.id == self.tray.install_components_id {
                 setup::ensure_ocr_interactive(pipeline::OCR_LANGUAGE, true);
+            } else if event.id == self.tray.download_model_id {
+                models::prompt_and_download_async(self.overlay.notify_handle(), true);
             } else if event.id == self.tray.quit_id {
                 self.quit = true;
             }
@@ -190,22 +260,102 @@ impl App {
         }
     }
 
-    /// Ctrl+Alt+T: aktif monitörü yakala, oku, çevir (arka planda).
-    fn start_translation(&mut self) {
+    /// Kaydırma başladığında eski kutuları anında gizle ve 500 ms debounce başlat.
+    fn on_mouse_scroll(&mut self) {
+        if !self.session_active || !self.auto_refresh_enabled {
+            return;
+        }
+        self.overlay.hide_visual_only();
+        self.pending_refresh = Some(RefreshTrigger::Scroll);
+        self.arm_refresh_timer(SCROLL_DEBOUNCE_MS);
+    }
+
+    /// Tıklamada 800 ms debounce başlat (ardışık tıklamalarda zamanlayıcı sıfırlanır).
+    fn on_mouse_click(&mut self) {
+        if !self.session_active || !self.auto_refresh_enabled {
+            return;
+        }
+        // Zaten scroll yüzünden gizlenmişse scroll önceliğini koru.
+        if self.pending_refresh != Some(RefreshTrigger::Scroll) {
+            self.pending_refresh = Some(RefreshTrigger::Click);
+        }
+        self.arm_refresh_timer(CLICK_DEBOUNCE_MS);
+    }
+
+    fn on_refresh_timer(&mut self) {
+        self.cancel_refresh_timer();
+        let Some(trigger) = self.pending_refresh.take() else {
+            return;
+        };
+        if !self.session_active || !self.auto_refresh_enabled {
+            return;
+        }
+        self.start_translation(trigger);
+    }
+
+    fn on_toggle_auto_refresh(&mut self) {
+        self.auto_refresh_enabled = self.tray.is_auto_refresh_enabled();
+        log!("otomatik yenileme: {}", self.auto_refresh_enabled);
+        if self.auto_refresh_enabled {
+            if self.session_active {
+                if let Err(err) = self.mouse_watcher.enable(self.overlay.notify_handle()) {
+                    diagnostics::log_error("mouse_hook::enable", &err);
+                }
+            }
+        } else {
+            self.cancel_refresh_timer();
+            self.pending_refresh = None;
+            self.queued_refresh = None;
+            self.mouse_watcher.disable();
+        }
+    }
+
+    fn arm_refresh_timer(&self, delay_ms: u32) {
+        let hwnd = HWND(self.overlay.notify_handle() as *mut c_void);
+        unsafe {
+            let _ = SetTimer(hwnd, TIMER_AUTO_REFRESH_ID, delay_ms, None);
+        }
+    }
+
+    fn cancel_refresh_timer(&self) {
+        let hwnd = HWND(self.overlay.notify_handle() as *mut c_void);
+        unsafe {
+            let _ = KillTimer(hwnd, TIMER_AUTO_REFRESH_ID);
+        }
+    }
+
+    /// Aktif monitörü yakala, oku, çevir (arka planda).
+    fn start_translation(&mut self, trigger: RefreshTrigger) {
         if self.job_running {
-            log!("önceki çeviri sürüyor, istek yok sayıldı");
+            // Çakışma koruması: işi üst üste bindirme; bitince en güncel tetiklemeyi çalıştır.
+            self.queued_refresh = Some(match (self.queued_refresh, trigger) {
+                (Some(RefreshTrigger::Scroll), RefreshTrigger::Click) => RefreshTrigger::Scroll,
+                _ => trigger,
+            });
+            log!("önceki çeviri sürüyor, yeni istek kuyruğa alındı ({trigger:?})");
             return;
         }
 
+        if trigger == RefreshTrigger::Manual {
+            self.cancel_refresh_timer();
+            self.pending_refresh = None;
+            self.queued_refresh = None;
+        }
+
         if !setup::is_ocr_ready(pipeline::OCR_LANGUAGE) {
-            setup::ensure_ocr_interactive(pipeline::OCR_LANGUAGE, false);
+            if trigger == RefreshTrigger::Manual {
+                setup::ensure_ocr_interactive(pipeline::OCR_LANGUAGE, false);
+            }
             return;
         }
 
         let area = match capture::active_monitor_rect() {
             Ok(area) => area,
             Err(err) => {
-                show_message(&format!("{err:#}"), true);
+                diagnostics::log_error("capture::active_monitor_rect", &err);
+                if trigger == RefreshTrigger::Manual {
+                    show_message(&format!("{err:#}"), true);
+                }
                 return;
             }
         };
@@ -218,22 +368,29 @@ impl App {
             }
         }
 
-        let translator = self.translator.take().unwrap_or_else(|| {
-            let t = translator::default_translator();
-            log!("çevirmen yüklendi: {}", t.name());
-            t
-        });
+        // Boş tıklama koruması: yalnızca tıklama yenilemesinde parmak izi karşılaştır.
+        let skip_if_fingerprint = if trigger == RefreshTrigger::Click {
+            self.last_fingerprint
+        } else {
+            None
+        };
 
         self.generation += 1;
         let job = Job {
             generation: self.generation,
             area,
-            translator,
+            translator: self.translator.take(),
             settle_before_capture,
+            skip_if_fingerprint,
         };
         match pipeline::spawn(job, self.job_tx.clone(), self.overlay.notify_handle()) {
             Ok(()) => self.job_running = true,
-            Err(err) => show_message(&format!("{err:#}"), true),
+            Err(err) => {
+                diagnostics::log_error("pipeline::spawn", &err);
+                if trigger == RefreshTrigger::Manual {
+                    show_message(&format!("{err:#}"), true);
+                }
+            }
         }
     }
 
@@ -248,44 +405,87 @@ impl App {
             return;
         }
         self.translator = Some(translator);
+        let engine_name = self.translator.as_ref().map_or("", |t| t.name());
 
         match outcome {
-            Ok(output) => {
+            Ok(Output::Unchanged) => {
                 log!(
-                    "{} satır okundu, {} çevrildi ({} ms)",
-                    output.lines_seen,
-                    output.blocks.len(),
+                    "ekran değişmedi (boş tıklama) — OCR/çeviri atlandı ({} ms)",
                     elapsed.as_millis()
                 );
-                if output.blocks.is_empty() {
+            }
+            Ok(Output::Translated {
+                blocks,
+                lines_seen,
+                fingerprint,
+            }) => {
+                self.last_fingerprint = Some(fingerprint);
+                log!(
+                    "[{}] {} satır okundu, {} çevrildi ({} ms)",
+                    engine_name,
+                    lines_seen,
+                    blocks.len(),
+                    elapsed.as_millis()
+                );
+                if blocks.is_empty() {
                     if let Err(err) = self.overlay.hide() {
                         log!("overlay gizlenemedi: {err:#}");
                     }
-                    self.set_dismiss_hotkey(false);
-                    return;
-                }
-                match self.overlay.show(area, &output.blocks) {
-                    Ok(()) => self.set_dismiss_hotkey(true),
-                    Err(err) => show_message(&format!("{err:#}"), true),
+                    if !self.session_active {
+                        self.set_dismiss_hotkey(false);
+                    }
+                } else {
+                    match self.overlay.show(area, &blocks) {
+                        Ok(()) => {
+                            self.session_active = true;
+                            self.set_dismiss_hotkey(true);
+                            if self.auto_refresh_enabled {
+                                if let Err(err) =
+                                    self.mouse_watcher.enable(self.overlay.notify_handle())
+                                {
+                                    diagnostics::log_error("mouse_hook::enable", &err);
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            diagnostics::log_error("overlay::show", &err);
+                            show_message(&format!("{err:#}"), true);
+                        }
+                    }
                 }
             }
             Err(err) => {
+                diagnostics::log_error("pipeline", &err);
                 self.dismiss();
                 show_message(&format!("{err:#}"), true);
+                return;
+            }
+        }
+
+        // Bu iş sürerken yeni bir kaydırma/tıklama geldiyse şimdi güvenle çalıştır.
+        if let Some(next_trigger) = self.queued_refresh.take() {
+            if self.session_active && self.auto_refresh_enabled {
+                self.start_translation(next_trigger);
             }
         }
     }
 
-    /// Esc: overlay'i gizle, bekleyen işi iptal et, belleği temizle.
+    /// Esc: overlay'i gizle, fare kancasını kaldır, zamanlayıcıyı iptal et, belleği temizle.
     fn dismiss(&mut self) {
         self.generation += 1;
+        self.session_active = false;
+        self.pending_refresh = None;
+        self.queued_refresh = None;
+        self.last_fingerprint = None;
+        self.cancel_refresh_timer();
+        self.mouse_watcher.disable();
         if let Err(err) = self.overlay.hide() {
             log!("overlay gizlenemedi: {err:#}");
         }
         self.set_dismiss_hotkey(false);
         self.translator = None;
         trim_working_set();
-        log!("katman kapatıldı, bellek temizlendi");
+        log!("katman kapatıldı, fare kancası kaldırıldı, bellek temizlendi");
     }
 
     fn set_dismiss_hotkey(&mut self, enabled: bool) {

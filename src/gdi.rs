@@ -13,10 +13,10 @@ use anyhow::{bail, Context, Result};
 use windows::core::w;
 use windows::Win32::Foundation::{COLORREF, HANDLE, HWND};
 use windows::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, CreateDIBSection, CreateFontW, CreateSolidBrush, DeleteDC, DeleteObject,
-    GetDC, ReleaseDC, SelectObject, ANTIALIASED_QUALITY, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
-    CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, FF_SWISS, FW_SEMIBOLD,
-    HBITMAP, HBRUSH, HDC, HGDIOBJ, OUT_DEFAULT_PRECIS,
+    CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject, GetDC, ReleaseDC,
+    SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
+    DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, FF_SWISS, FW_SEMIBOLD, HBITMAP, HDC, HGDIOBJ,
+    OUT_DEFAULT_PRECIS,
 };
 
 /// `RGB(r, g, b)` makrosunun karşılığı.
@@ -146,8 +146,8 @@ impl Drop for DibSection {
 pub struct GdiObject(HGDIOBJ);
 
 impl GdiObject {
-    /// Segoe UI, yarı kalın, gri tonlamalı kenar yumuşatmalı font.
-    /// `px_height`: piksel cinsinden karakter (em) yüksekliği.
+    /// Segoe UI, yarı kalın, Windows ClearType alt-piksel keskinlikli font.
+    /// `px_height`: fiziksel piksel cinsinden karakter (em) yüksekliği.
     pub fn ui_font(px_height: i32) -> Result<Self> {
         let font = unsafe {
             CreateFontW(
@@ -162,8 +162,7 @@ impl GdiObject {
                 DEFAULT_CHARSET.0 as u32,
                 OUT_DEFAULT_PRECIS.0 as u32,
                 CLIP_DEFAULT_PRECIS.0 as u32,
-                // ClearType renk saçaklarına yol açar; alfa hesabı için gri tonlama şart.
-                ANTIALIASED_QUALITY.0 as u32,
+                CLEARTYPE_QUALITY.0 as u32,
                 (DEFAULT_PITCH.0 | FF_SWISS.0) as u32,
                 w!("Segoe UI"),
             )
@@ -174,20 +173,8 @@ impl GdiObject {
         Ok(Self(HGDIOBJ(font.0)))
     }
 
-    pub fn solid_brush(color: COLORREF) -> Result<Self> {
-        let brush = unsafe { CreateSolidBrush(color) };
-        if brush.is_invalid() {
-            bail!("Fırça oluşturulamadı");
-        }
-        Ok(Self(HGDIOBJ(brush.0)))
-    }
-
     pub fn raw(&self) -> HGDIOBJ {
         self.0
-    }
-
-    pub fn as_brush(&self) -> HBRUSH {
-        HBRUSH(self.0 .0)
     }
 }
 

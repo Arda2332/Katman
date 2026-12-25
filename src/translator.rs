@@ -2,17 +2,20 @@
 //!
 //! Mimari, genişletilebilir [`Translator`] trait'i üzerine kuruludur:
 //!
-//! - [`DictionaryTranslator`]: MVP. Derleme zamanında `.exe`'ye gömülen
-//!   EN → TR arayüz/teknik terimler sözlüğü (`data/en_tr.txt`). En uzun ifade
-//!   önce eşleşir, büyük/küçük harf düzeni korunur, basit çoğul desteği vardır.
+//! - [`DictionaryTranslator`]: Katman 1. Derleme zamanında `.exe`'ye gömülen
+//!   EN → TR arayüz/teknik terimler sözlüğü (`data/en_tr.txt`). Kısa buton ve
+//!   menülerde 0 ms hızla çalışır; yarı-çeviri koruması sayesinde bozuk
+//!   cümleler üretmez.
+//! - [`HybridTranslator`]: Katman 1 (hızlı sözlük) → Katman 2 (CPU tabanlı
+//!   yerel ONNX NMT modeli `models/opus-mt-en-tr`). Model kurulu değilse
+//!   sorunsuz biçimde yalnızca sözlük modunda çalışır.
 //! - [`CachedTranslator`]: Herhangi bir çevirmeni saran, sınırlı boyutlu bellek
 //!   içi önbellek.
-//!
-//! V2 için: CPU üzerinde çalışan INT8 NMT modeli (`ct2rs` / `ort`) veya
-//! `fst`/SQLite tabanlı geniş sözlük, sadece `Translator`'ı uygulayarak
-//! takılabilir; uygulamanın geri kalanı değişmez.
 
 use std::collections::HashMap;
+
+use crate::models;
+use crate::nmt::OnnxNmtTranslator;
 
 /// `.exe` içine gömülü sözlük kaynağı.
 const EMBEDDED_DICTIONARY: &str = include_str!("../data/en_tr.txt");
@@ -25,6 +28,14 @@ const DEFAULT_CACHE_CAPACITY: usize = 2048;
 /// Bu oranın altındaki satırlar sözlük modunda bozulmadan bırakılır (`None`).
 const MIN_COVERAGE_PERCENT: usize = 75;
 
+/// Çevirinin hangi katmandan geldiğini belirtir (teşhis ve istatistik için).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TranslationOrigin {
+    Dictionary,
+    Nmt,
+    Cache,
+}
+
 /// Tüm çeviri arka uçlarının uyguladığı ortak arayüz.
 ///
 /// `Send`: çeviri, kullanıcı arayüzünü dondurmamak için işçi iş parçacığında yapılır.
@@ -35,14 +46,75 @@ pub trait Translator: Send {
     /// Bir metin satırını çevirir. Çevrilecek hiçbir şey bulunamazsa `None`
     /// döner; böylece overlay gereksiz kutularla doldurulmaz.
     fn translate(&mut self, text: &str) -> Option<String>;
+
+    /// Çeviriyi kaynağıyla birlikte döndürür.
+    fn translate_with_origin(&mut self, text: &str) -> Option<(String, TranslationOrigin)> {
+        self.translate(text).map(|t| (t, TranslationOrigin::Nmt))
+    }
 }
 
-/// Uygulamanın varsayılan çevirmenini oluşturur (önbellekli gömülü sözlük).
+/// Uygulamanın varsayılan çevirmenini oluşturur:
+/// **Önbellek → Gömülü Sözlük (0 ms) → Yerel CPU ONNX NMT (yüklüyse)**.
 pub fn default_translator() -> Box<dyn Translator> {
+    let dict = DictionaryTranslator::embedded();
+    let nmt = if models::is_model_installed() {
+        match models::model_dir().and_then(|dir| OnnxNmtTranslator::load(&dir)) {
+            Ok(engine) => Some(engine),
+            Err(err) => {
+                crate::diagnostics::log_error("nmt::load", &err);
+                if cfg!(debug_assertions) {
+                    eprintln!("[katman] ONNX NMT yüklenemedi, sözlük moduna düşüldü: {err:#}");
+                }
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     Box::new(CachedTranslator::new(
-        DictionaryTranslator::embedded(),
+        HybridTranslator::new(dict, nmt),
         DEFAULT_CACHE_CAPACITY,
     ))
+}
+
+/// İki katmanlı hibrit çevirmen: önce gömülü sözlük, eşleşmezse isteğe bağlı NMT.
+pub struct HybridTranslator<F> {
+    dictionary: DictionaryTranslator,
+    fallback: Option<F>,
+}
+
+impl<F: Translator> HybridTranslator<F> {
+    pub fn new(dictionary: DictionaryTranslator, fallback: Option<F>) -> Self {
+        Self {
+            dictionary,
+            fallback,
+        }
+    }
+}
+
+impl<F: Translator> Translator for HybridTranslator<F> {
+    fn name(&self) -> &str {
+        if self.fallback.is_some() {
+            "hibrit (sözlük + onnx-nmt-cpu)"
+        } else {
+            self.dictionary.name()
+        }
+    }
+
+    fn translate(&mut self, text: &str) -> Option<String> {
+        self.translate_with_origin(text).map(|(s, _)| s)
+    }
+
+    fn translate_with_origin(&mut self, text: &str) -> Option<(String, TranslationOrigin)> {
+        if let Some(fast) = self.dictionary.translate(text) {
+            return Some((fast, TranslationOrigin::Dictionary));
+        }
+        self.fallback
+            .as_mut()
+            .and_then(|nmt| nmt.translate(text))
+            .map(|tr| (tr, TranslationOrigin::Nmt))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -233,14 +305,19 @@ impl<T: Translator> Translator for CachedTranslator<T> {
     }
 
     fn translate(&mut self, text: &str) -> Option<String> {
+        self.translate_with_origin(text).map(|(s, _)| s)
+    }
+
+    fn translate_with_origin(&mut self, text: &str) -> Option<(String, TranslationOrigin)> {
         if let Some(hit) = self.cache.get(text) {
-            return hit.clone();
+            return hit.clone().map(|s| (s, TranslationOrigin::Cache));
         }
-        let result = self.inner.translate(text);
+        let result = self.inner.translate_with_origin(text);
         if self.cache.len() >= self.capacity {
             self.cache.clear();
         }
-        self.cache.insert(text.to_owned(), result.clone());
+        self.cache
+            .insert(text.to_owned(), result.as_ref().map(|(s, _)| s.clone()));
         result
     }
 }

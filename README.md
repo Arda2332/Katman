@@ -31,7 +31,10 @@ src/
 ├── capture.rs     # Ekran görüntüsünü doğrudan RAM'e alma (GDI, diske yazmadan)
 ├── gdi.rs         # GDI kaynakları (DC, DIB, font, fırça) için RAII sarmalayıcılar
 ├── ocr.rs         # Windows.Media.Ocr ile metin + (x, y, w, h) koordinatları
-├── translator.rs  # Translator trait'i, gömülü EN→TR sözlük, bellek içi önbellek
+├── translator.rs  # Translator trait'i, önbellek, sözlük + hibrit NMT yönlendirmesi
+├── nmt.rs         # CPU tabanlı yerel ONNX NMT motoru (ort, 2-4 çekirdek, GPU'suz)
+├── spm.rs         # Saf Rust SentencePiece (.spm) + vocab.json tokenizer
+├── models.rs      # Taşınabilir models/ klasörü yönetimi ve tek tıkla model indirme
 ├── overlay.rs     # Çerçevesiz, şeffaf, her zaman üstte, click-through pencere
 ├── pipeline.rs    # Arka plan işçi iş parçacığı (yakala → OCR → çevir)
 ├── setup.rs       # Eksik Windows OCR paketini algılama ve tek tıkla (UAC) kurma
@@ -79,7 +82,7 @@ cargo build --release
 - [x] **Aşama 2:** Çekirdek MVP (capture, ocr, translator, overlay, main)
 - [x] **Aşama 3:** Release derleme, test ve dil paketi kontrolü
 - [x] **Adım 4A:** Otomatik `en-US` OCR kurulumu (`setup.rs`), genişletilmiş sözlük ve yarı-çeviri koruması
-- [ ] **Adım 4B:** CPU üzerinde portable ONNX NMT (`ort`) + tepsi menüsünden tek tıkla model indirme
+- [x] **Adım 4B:** CPU üzerinde portable ONNX NMT (`ort`) + tepsi menüsünden tek tıkla model indirme
 - [ ] **V2:** Çoklu monitör ve DPI iyileştirmeleri, yapılandırılabilir kısayollar
 
 ## 🤝 Katkı

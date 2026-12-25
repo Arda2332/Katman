@@ -11,7 +11,6 @@ use anyhow::{Context, Result};
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_CANCELLED, HWND};
 use windows::Win32::System::Threading::{WaitForSingleObject, INFINITE};
-use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED};
 use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
 use windows::Win32::UI::WindowsAndMessaging::{
     MessageBoxW, IDYES, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONQUESTION, MB_ICONWARNING, MB_OK,
@@ -24,14 +23,9 @@ use crate::ocr;
 static INSTALL_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 
 /// Verilen OCR dil paketinin (ör. `"en-US"`) sistemde yüklü olup olmadığını
-/// kontrol eder. WinRT başlatması gerekiyorsa geçici olarak başlatır.
+/// kontrol eder.
 pub fn is_ocr_ready(language_tag: &str) -> bool {
-    let ro_init = unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.is_ok();
-    let ready = ocr::is_language_installed(language_tag).unwrap_or(false);
-    if ro_init {
-        unsafe { RoUninitialize() };
-    }
-    ready
+    ocr::is_language_installed(language_tag).unwrap_or(false)
 }
 
 /// Eksik OCR paketini kontrol eder; eksikse kullanıcıya sorup arka planda
