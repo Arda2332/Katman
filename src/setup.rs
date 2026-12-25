@@ -4,20 +4,22 @@
 //! eksik `en-US` Windows OCR dil paketini algılar, UAC onayı (`runas`) ile
 //! kurar ve kurulum bittiğinde sonucu doğrular.
 
+use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 
 use anyhow::{Context, Result};
 use windows::core::{w, HSTRING, PCWSTR};
-use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_CANCELLED, HWND};
+use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_CANCELLED, HWND, LPARAM, WPARAM};
 use windows::Win32::System::Threading::{WaitForSingleObject, INFINITE};
 use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
 use windows::Win32::UI::WindowsAndMessaging::{
-    MessageBoxW, IDYES, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONQUESTION, MB_ICONWARNING, MB_OK,
-    MB_YESNO, SW_SHOWNORMAL,
+    MessageBoxW, PostMessageW, IDYES, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONQUESTION,
+    MB_ICONWARNING, MB_OK, MB_YESNO, SW_SHOWNORMAL,
 };
 
 use crate::ocr;
+use crate::overlay::WM_KATMAN_STATUS_CHANGED;
 
 /// Aynı anda birden fazla kurulum penceresi açılmasını önler.
 static INSTALL_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
@@ -28,12 +30,21 @@ pub fn is_ocr_ready(language_tag: &str) -> bool {
     ocr::is_language_installed(language_tag).unwrap_or(false)
 }
 
+/// OCR kurulumu şu an sürüyorsa `true` döner.
+pub fn is_installing() -> bool {
+    INSTALL_IN_PROGRESS.load(Ordering::Acquire)
+}
+
 /// Eksik OCR paketini kontrol eder; eksikse kullanıcıya sorup arka planda
 /// yönetici onayıyla (`runas`) kurulum başlatır.
 ///
 /// - `notify_if_ready`: `true` ise paket zaten yüklüyken bilgi kutusu gösterir
 ///   (tepsi menüsünden elle tetiklendiğinde kullanışlıdır).
-pub fn ensure_ocr_interactive(language_tag: &'static str, notify_if_ready: bool) {
+pub fn ensure_ocr_interactive(
+    language_tag: &'static str,
+    notify_hwnd: isize,
+    notify_if_ready: bool,
+) {
     if INSTALL_IN_PROGRESS.load(Ordering::Acquire) {
         show_box(
             "OCR dil paketi kurulumu zaten devam ediyor.\n\n\
@@ -74,15 +85,18 @@ pub fn ensure_ocr_interactive(language_tag: &'static str, notify_if_ready: bool)
         return;
     }
 
+    notify_status(notify_hwnd);
+
     let spawn_res = thread::Builder::new()
         .name("katman-ocr-setup".into())
         .spawn(move || {
-            let _guard = InstallGuard;
+            let _guard = InstallGuard(notify_hwnd);
             run_elevated_ocr_install(language_tag);
         });
 
     if let Err(err) = spawn_res {
         INSTALL_IN_PROGRESS.store(false, Ordering::Release);
+        notify_status(notify_hwnd);
         show_box(
             &format!("Kurulum iş parçacığı başlatılamadı: {err}"),
             MB_OK | MB_ICONERROR,
@@ -90,11 +104,25 @@ pub fn ensure_ocr_interactive(language_tag: &'static str, notify_if_ready: bool)
     }
 }
 
-struct InstallGuard;
+struct InstallGuard(isize);
 
 impl Drop for InstallGuard {
     fn drop(&mut self) {
         INSTALL_IN_PROGRESS.store(false, Ordering::Release);
+        notify_status(self.0);
+    }
+}
+
+fn notify_status(notify_hwnd: isize) {
+    if notify_hwnd != 0 {
+        unsafe {
+            let _ = PostMessageW(
+                HWND(notify_hwnd as *mut c_void),
+                WM_KATMAN_STATUS_CHANGED,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
     }
 }
 

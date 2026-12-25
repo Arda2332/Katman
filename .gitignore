@@ -18,3 +18,5 @@ target/
 
 # --- İndirilen çevrimdışı NMT model ağırlıkları (taşınabilir klasör) ---
 /models/
+katman_config.json
+katman_crash.log

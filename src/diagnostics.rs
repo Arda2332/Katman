@@ -235,8 +235,11 @@ pub fn run_self_test() -> Result<()> {
 
     // 5. Overlay çizimi ve temizliği
     let t_ov = Instant::now();
+    let cfg = crate::config::Config::load();
     let mut overlay = Overlay::new().context("Overlay::new başarısız")?;
-    overlay.show(area, &blocks).context("Overlay::show başarısız")?;
+    overlay
+        .show(area, &blocks, cfg.overlay_style())
+        .context("Overlay::show başarısız")?;
     overlay.hide().context("Overlay::hide başarısız")?;
     eprintln!(
         "[self-test] 5/5 Overlay çizim+gizleme başarılı ({} kutu, {} ms)",

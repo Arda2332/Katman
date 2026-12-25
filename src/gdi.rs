@@ -15,8 +15,8 @@ use windows::Win32::Foundation::{COLORREF, HANDLE, HWND};
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject, GetDC, ReleaseDC,
     SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
-    DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, FF_SWISS, FW_SEMIBOLD, HBITMAP, HDC, HGDIOBJ,
-    OUT_DEFAULT_PRECIS,
+    DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, FF_SWISS, FW_BOLD, FW_NORMAL, FW_SEMIBOLD,
+    HBITMAP, HDC, HGDIOBJ, OUT_DEFAULT_PRECIS,
 };
 
 /// `RGB(r, g, b)` makrosunun karşılığı.
@@ -149,13 +149,27 @@ impl GdiObject {
     /// Segoe UI, yarı kalın, Windows ClearType alt-piksel keskinlikli font.
     /// `px_height`: fiziksel piksel cinsinden karakter (em) yüksekliği.
     pub fn ui_font(px_height: i32) -> Result<Self> {
+        Self::ui_font_weighted(px_height, FW_SEMIBOLD.0 as i32)
+    }
+
+    /// Segoe UI, normal ağırlıklı ClearType font.
+    pub fn ui_font_regular(px_height: i32) -> Result<Self> {
+        Self::ui_font_weighted(px_height, FW_NORMAL.0 as i32)
+    }
+
+    /// Segoe UI, kalın (bold) ClearType font.
+    pub fn ui_font_bold(px_height: i32) -> Result<Self> {
+        Self::ui_font_weighted(px_height, FW_BOLD.0 as i32)
+    }
+
+    fn ui_font_weighted(px_height: i32, weight: i32) -> Result<Self> {
         let font = unsafe {
             CreateFontW(
                 -px_height.max(1),
                 0,
                 0,
                 0,
-                FW_SEMIBOLD.0 as i32,
+                weight,
                 0,
                 0,
                 0,

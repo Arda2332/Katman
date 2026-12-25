@@ -50,6 +50,12 @@ pub const WM_KATMAN_MOUSE_SCROLL: u32 = WM_APP + 3;
 /// `WH_MOUSE_LL` kancasından gelen tıklama bildirimi.
 pub const WM_KATMAN_MOUSE_CLICK: u32 = WM_APP + 4;
 
+/// Kontrol panelinden (UI) ana döngüye gönderilen aksiyon bildirimi.
+pub const WM_KATMAN_UI_ACTION: u32 = WM_APP + 5;
+
+/// OCR kurulumu veya NMT indirme durumu değiştiğinde paneli yenileme mesajı.
+pub const WM_KATMAN_STATUS_CHANGED: u32 = WM_APP + 6;
+
 const CLASS_NAME: PCWSTR = w!("KatmanOverlayWindow");
 
 /// Kutu arka plan rengi: modern mat koyu `#14161A`.
@@ -71,8 +77,24 @@ const TEXT_B: u8 = 0xF6;
 const BOX_ALPHA: u8 = 248;
 
 /// 96 DPI (100% ölçek) için taban minimum font boyutu; yüksek DPI'da orantılı büyür.
-const BASE_MIN_FONT_PX: f32 = 14.0;
+const BASE_MIN_FONT_PX: u8 = 14;
 const MAX_FONT_PX: i32 = 72;
+
+/// Kullanıcı ayarlarından gelen dinamik overlay görünüm parametreleri.
+#[derive(Debug, Clone, Copy)]
+pub struct OverlayStyle {
+    pub box_alpha: u8,
+    pub min_font_px: u8,
+}
+
+impl Default for OverlayStyle {
+    fn default() -> Self {
+        Self {
+            box_alpha: BOX_ALPHA,
+            min_font_px: BASE_MIN_FONT_PX,
+        }
+    }
+}
 
 /// Overlay üzerinde çizilecek tek bir çeviri kutusu.
 #[derive(Debug, Clone)]
@@ -138,8 +160,13 @@ impl Overlay {
     }
 
     /// Çevirileri `area` (fiziksel ekran koordinatları) üzerine çizer ve pencereyi gösterir.
-    pub fn show(&mut self, area: ScreenRect, blocks: &[OverlayBlock]) -> Result<()> {
-        self.update_surface(area, blocks)?;
+    pub fn show(
+        &mut self,
+        area: ScreenRect,
+        blocks: &[OverlayBlock],
+        style: OverlayStyle,
+    ) -> Result<()> {
+        self.update_surface(area, blocks, style)?;
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
             SetWindowPos(
@@ -173,12 +200,21 @@ impl Overlay {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
         }
         self.visible = false;
-        self.update_surface(ScreenRect { x: 0, y: 0, width: 1, height: 1 }, &[])
+        self.update_surface(
+            ScreenRect { x: 0, y: 0, width: 1, height: 1 },
+            &[],
+            OverlayStyle::default(),
+        )
     }
 
     /// Bellekte fiziksel 1:1 BGRA tuval oluşturur, kutuları ve ClearType
     /// yazıları çizer ve `UpdateLayeredWindow` ile pencereye aktarır.
-    fn update_surface(&self, area: ScreenRect, blocks: &[OverlayBlock]) -> Result<()> {
+    fn update_surface(
+        &self,
+        area: ScreenRect,
+        blocks: &[OverlayBlock],
+        style: OverlayStyle,
+    ) -> Result<()> {
         let screen = ScreenDc::acquire()?;
         let memory = MemoryDc::compatible_with(screen.raw())?;
         let mut dib = DibSection::new(screen.raw(), area.width, area.height)?;
@@ -202,6 +238,7 @@ impl Overlay {
                     &mut alpha_mask,
                     area,
                     dpi_scale,
+                    style,
                     block,
                 )?;
             }
@@ -209,7 +246,7 @@ impl Overlay {
             unsafe {
                 let _ = GdiFlush();
             }
-            finalize_layered_alpha(dib.pixels_mut(), &alpha_mask);
+            finalize_layered_alpha(dib.pixels_mut(), &alpha_mask, style.box_alpha);
         }
 
         let dst = POINT { x: area.x, y: area.y };
@@ -297,6 +334,7 @@ fn draw_block(
     alpha_mask: &mut [u8],
     area: ScreenRect,
     dpi_scale: f32,
+    style: OverlayStyle,
     block: &OverlayBlock,
 ) -> Result<()> {
     let r = block.rect;
@@ -305,7 +343,7 @@ fn draw_block(
         return Ok(());
     }
 
-    let min_font_px = (BASE_MIN_FONT_PX * dpi_scale).round() as i32;
+    let min_font_px = (style.min_font_px as f32 * dpi_scale).round() as i32;
     let pad_x = (6.0 * dpi_scale).round().clamp(4.0, 12.0) as i32;
     let pad_y = (5.0 * dpi_scale).round().clamp(4.0, 10.0) as i32;
     let radius = (5.0 * dpi_scale).clamp(4.0, 8.0);
@@ -347,6 +385,7 @@ fn draw_block(
         box_w,
         box_h,
         radius,
+        style.box_alpha,
     );
 
     let _font = SelectGuard::new(dc, font.raw());
@@ -379,6 +418,7 @@ fn paint_rounded_box(
     width: i32,
     height: i32,
     radius: f32,
+    box_alpha: u8,
 ) {
     let x0 = left.max(0) as usize;
     let y0 = top.max(0) as usize;
@@ -410,7 +450,7 @@ fn paint_rounded_box(
                 continue;
             }
             let cov = (0.5 - sdf).clamp(0.0, 1.0);
-            let box_a = (cov * BOX_ALPHA as f32).round() as u8;
+            let box_a = (cov * box_alpha as f32).round() as u8;
             if box_a == 0 {
                 continue;
             }
@@ -451,7 +491,7 @@ fn measure(dc: HDC, font: &GdiObject, text: &mut [u16]) -> (i32, i32) {
 ///   ClearType alt-pikselleri) **tam opak (`alpha = 255`)** bırakılır; böylece
 ///   yazı kenarları karartılmaz veya bulanıklaşmaz.
 /// - Saf arka plan ve kenarlık pikselleri `alpha_mask` değerine göre premultiply edilir.
-fn finalize_layered_alpha(pixels: &mut [u8], alpha_mask: &[u8]) {
+fn finalize_layered_alpha(pixels: &mut [u8], alpha_mask: &[u8], box_alpha: u8) {
     for (px, &mask_a) in pixels.chunks_exact_mut(4).zip(alpha_mask.iter()) {
         if mask_a == 0 {
             px[0] = 0;
@@ -464,7 +504,7 @@ fn finalize_layered_alpha(pixels: &mut [u8], alpha_mask: &[u8]) {
         let is_bg_or_border = (px[0] == BG_B && px[1] == BG_G && px[2] == BG_R)
             || (px[0] == BORDER_B && px[1] == BORDER_G && px[2] == BORDER_R);
 
-        if mask_a == BOX_ALPHA && !is_bg_or_border {
+        if mask_a == box_alpha && !is_bg_or_border {
             // ClearType ile çizilmiş metin pikseli: tam opak, RGB değerine dokunma!
             px[3] = 255;
         } else {

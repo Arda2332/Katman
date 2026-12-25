@@ -11,6 +11,7 @@ const ICON_SIZE: u32 = 32;
 
 pub struct Tray {
     icon: TrayIcon,
+    pub open_panel_id: MenuId,
     pub translate_id: MenuId,
     pub hide_id: MenuId,
     pub auto_refresh_item: CheckMenuItem,
@@ -21,13 +22,14 @@ pub struct Tray {
 }
 
 impl Tray {
-    pub fn new() -> Result<Self> {
-        let translate = MenuItem::new("Ekranı çevir\tCtrl+Alt+T", true, None);
+    pub fn new(auto_refresh_checked: bool, hotkey_label: &str) -> Result<Self> {
+        let open_panel = MenuItem::new("Katman Panelini Aç", true, None);
+        let translate = MenuItem::new(format!("Ekranı çevir\t{hotkey_label}"), true, None);
         let hide = MenuItem::new("Katmanı gizle\tEsc", true, None);
         let auto_refresh = CheckMenuItem::new(
             "Otomatik Yenileme (Kaydırma / Tıklama)",
             true,
-            true,
+            auto_refresh_checked,
             None,
         );
         let install_components = MenuItem::new("Eksik Bileşenleri Kur (OCR)", true, None);
@@ -35,6 +37,8 @@ impl Tray {
         let quit = MenuItem::new("Çıkış", true, None);
 
         let menu = Menu::new();
+        menu.append(&open_panel)?;
+        menu.append(&PredefinedMenuItem::separator())?;
         menu.append(&translate)?;
         menu.append(&hide)?;
         menu.append(&PredefinedMenuItem::separator())?;
@@ -49,15 +53,17 @@ impl Tray {
             .context("Tepsi simgesi oluşturulamadı")?;
 
         let tray = TrayIconBuilder::new()
-            .with_tooltip(tooltip_text(crate::models::is_model_installed()))
+            .with_tooltip(tooltip_text(crate::models::is_model_installed(), hotkey_label))
             .with_icon(icon)
             .with_menu(Box::new(menu))
+            .with_menu_on_left_click(false)
             .build()
             .context("Sistem tepsisi simgesi oluşturulamadı")?;
 
         let auto_refresh_id = auto_refresh.id().clone();
         Ok(Self {
             icon: tray,
+            open_panel_id: open_panel.id().clone(),
             translate_id: translate.id().clone(),
             hide_id: hide.id().clone(),
             auto_refresh_item: auto_refresh,
@@ -72,22 +78,29 @@ impl Tray {
         self.auto_refresh_item.is_checked()
     }
 
-    /// Tepsi ipucunu aktif çeviri motoruna göre günceller.
-    pub fn refresh_status(&self, nmt_installed: bool) {
-        let _ = self.icon.set_tooltip(Some(tooltip_text(nmt_installed)));
+    pub fn set_auto_refresh_checked(&self, checked: bool) {
+        self.auto_refresh_item.set_checked(checked);
+    }
+
+    /// Tepsi ipucunu aktif çeviri motoruna ve kısayola göre günceller.
+    pub fn refresh_status(&self, nmt_installed: bool, hotkey_label: &str) {
+        let _ = self
+            .icon
+            .set_tooltip(Some(tooltip_text(nmt_installed, hotkey_label)));
     }
 }
 
-fn tooltip_text(nmt_installed: bool) -> String {
+fn tooltip_text(nmt_installed: bool, hotkey_label: &str) -> String {
     let mode = if nmt_installed {
         "ONNX NMT + Sözlük"
     } else {
         "Sözlük"
     };
     format!(
-        "Katman {} [{}] — Ctrl+Alt+T: çevir, Esc: gizle",
+        "Katman {} [{}] — {}: çevir, Esc: gizle",
         env!("CARGO_PKG_VERSION"),
-        mode
+        mode,
+        hotkey_label
     )
 }
 

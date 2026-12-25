@@ -26,6 +26,7 @@ macro_rules! log {
 }
 
 mod capture;
+mod config;
 mod diagnostics;
 mod gdi;
 mod models;
@@ -38,15 +39,16 @@ mod setup;
 mod spm;
 mod translator;
 mod tray;
+mod ui;
 
 use std::ffi::c_void;
 use std::sync::mpsc::{self, Receiver, Sender};
 
 use anyhow::{bail, Context, Result};
-use global_hotkey::hotkey::{Code, HotKey, Modifiers};
+use global_hotkey::hotkey::{Code, HotKey};
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use tray_icon::menu::MenuEvent;
-use tray_icon::TrayIconEvent;
+use tray_icon::{MouseButton, MouseButtonState, TrayIconEvent};
 use windows::core::{w, HSTRING};
 use windows::Win32::Foundation::{GetLastError, BOOL, ERROR_ALREADY_EXISTS, HWND};
 use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcess, SetProcessWorkingSetSize};
@@ -59,10 +61,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MSG, WM_TIMER,
 };
 
+use config::Config;
 use mouse_hook::MouseWatcher;
 use overlay::Overlay;
 use pipeline::{Job, JobResult, Output};
 use translator::Translator;
+use ui::{ControlPanel, PanelSnapshot, Tab, UiAction};
 
 /// Debounce zamanlayıcı kimliği ve bekleme süreleri (ms).
 const TIMER_AUTO_REFRESH_ID: usize = 1;
@@ -112,25 +116,36 @@ fn run() -> Result<()> {
     }
 
     let mut app = App::new()?;
-    // İlk açılışta en-US OCR paketi yoksa kullanıcıya tek tıkla kurulum öner.
-    setup::ensure_ocr_interactive(pipeline::OCR_LANGUAGE, false);
-    log!("hazır — Ctrl+Alt+T ile çevir, Esc ile gizle");
+    // İlk çalıştırmada veya eksik bileşen (OCR / NMT) varsa cam paneli Durum sekmesinde aç.
+    let ocr_ready = setup::is_ocr_ready(pipeline::OCR_LANGUAGE);
+    let model_ready = models::is_model_installed();
+    if !app.config.onboarding_shown || !ocr_ready || !model_ready {
+        if !app.config.onboarding_shown {
+            app.config.onboarding_shown = true;
+            let _ = app.config.save();
+        }
+        app.open_panel(Some(Tab::Status));
+    }
+    log!("hazır — {} ile çevir, Esc ile gizle", app.config.hotkey);
     app.run_message_loop()
 }
 
 /// Uygulama durumu. Yalnızca ana (UI) iş parçacığında yaşar.
 struct App {
+    config: Config,
     overlay: Overlay,
     tray: tray::Tray,
+    /// Tembel (lazy) oluşturulan cam kontrol paneli: açılana kadar hiç kaynak tüketmez.
+    panel: Option<ControlPanel>,
+    ui_tx: Sender<UiAction>,
+    ui_rx: Receiver<UiAction>,
     mouse_watcher: MouseWatcher,
     hotkeys: GlobalHotKeyManager,
     hk_translate: HotKey,
     hk_dismiss: HotKey,
     dismiss_registered: bool,
-    /// Overlay oturumu aktif mi (`Ctrl+Alt+T` ile açıldı, `Esc` ile kapatılır).
+    /// Overlay oturumu aktif mi (kısayolla açıldı, `Esc` ile kapatılır).
     session_active: bool,
-    /// Tepsi menüsündeki "Otomatik Yenileme" ayarı (varsayılan: açık).
-    auto_refresh_enabled: bool,
     /// Zamanlayıcı dolunca tetiklenecek bekleyen yenileme türü.
     pending_refresh: Option<RefreshTrigger>,
     /// Bir iş sürerken gelen yenileme isteği (çakışmayı önlemek için tek kuyruk).
@@ -149,31 +164,43 @@ struct App {
 
 impl App {
     fn new() -> Result<Self> {
+        let config = Config::load();
         let overlay = Overlay::new()?;
-        let tray = tray::Tray::new()?;
-        let auto_refresh_enabled = tray.is_auto_refresh_enabled();
+        let tray = tray::Tray::new(config.auto_refresh, &config.hotkey)?;
 
         let hotkeys = GlobalHotKeyManager::new().context("Global kısayol yöneticisi başlatılamadı")?;
-        let hk_translate = HotKey::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::KeyT);
+        let hk_translate = config.parsed_hotkey();
         // Esc yalnızca overlay görünürken kaydedilir; aksi halde diğer
         // uygulamaların Esc tuşunu çalardık.
         let hk_dismiss = HotKey::new(None, Code::Escape);
-        hotkeys.register(hk_translate).context(
-            "Ctrl+Alt+T kısayolu kaydedilemedi. Başka bir uygulama bu kısayolu kullanıyor olabilir.",
-        )?;
+        if let Err(err) = hotkeys.register(hk_translate) {
+            diagnostics::log_error("hotkey::register", &anyhow::anyhow!("{err}"));
+            show_message(
+                &format!(
+                    "'{}' kısayolu kaydedilemedi (başka bir uygulama kullanıyor olabilir).\n\
+                     Katman Paneli > Ayarlar sekmesinden farklı bir kısayol seçebilirsiniz.",
+                    config.hotkey
+                ),
+                true,
+            );
+        }
 
         let (job_tx, job_rx) = mpsc::channel();
+        let (ui_tx, ui_rx) = mpsc::channel();
 
         Ok(Self {
+            config,
             overlay,
             tray,
+            panel: None,
+            ui_tx,
+            ui_rx,
             mouse_watcher: MouseWatcher::new(),
             hotkeys,
             hk_translate,
             hk_dismiss,
             dismiss_registered: false,
             session_active: false,
-            auto_refresh_enabled,
             pending_refresh: None,
             queued_refresh: None,
             last_fingerprint: None,
@@ -184,6 +211,41 @@ impl App {
             job_rx,
             quit: false,
         })
+    }
+
+    fn snapshot(&self) -> PanelSnapshot {
+        PanelSnapshot {
+            ocr_ready: setup::is_ocr_ready(pipeline::OCR_LANGUAGE),
+            ocr_installing: setup::is_installing(),
+            model_ready: models::is_model_installed(),
+            model_downloading: models::is_downloading(),
+            config: self.config.clone(),
+        }
+    }
+
+    fn open_panel(&mut self, tab: Option<Tab>) {
+        let snap = self.snapshot();
+        if self.panel.is_none() {
+            match ControlPanel::new(self.overlay.notify_handle(), self.ui_tx.clone(), snap.clone())
+            {
+                Ok(p) => self.panel = Some(p),
+                Err(err) => {
+                    diagnostics::log_error("ui::ControlPanel::new", &err);
+                    show_message(&format!("{err:#}"), true);
+                    return;
+                }
+            }
+        }
+        if let Some(panel) = self.panel.as_mut() {
+            panel.show(tab, snap);
+        }
+    }
+
+    fn refresh_panel(&mut self) {
+        let snap = self.snapshot();
+        if let Some(panel) = self.panel.as_mut() {
+            panel.update_snapshot(snap);
+        }
     }
 
     fn run_message_loop(&mut self) -> Result<()> {
@@ -205,9 +267,12 @@ impl App {
                 overlay::WM_KATMAN_MODEL_READY => {
                     // Yeni indirilen ONNX NMT modeli sonraki çeviride yüklensin.
                     self.translator = None;
-                    self.tray.refresh_status(models::is_model_installed());
+                    self.tray
+                        .refresh_status(models::is_model_installed(), &self.config.hotkey);
+                    self.refresh_panel();
                     log!("gelişmiş NMT modeli hazır; sonraki çeviride etkinleşecek");
                 }
+                overlay::WM_KATMAN_STATUS_CHANGED => self.refresh_panel(),
                 overlay::WM_KATMAN_MOUSE_SCROLL => self.on_mouse_scroll(),
                 overlay::WM_KATMAN_MOUSE_CLICK => self.on_mouse_click(),
                 WM_TIMER if msg.wParam.0 == TIMER_AUTO_REFRESH_ID => self.on_refresh_timer(),
@@ -237,14 +302,20 @@ impl App {
         }
 
         while let Ok(event) = MenuEvent::receiver().try_recv() {
-            if event.id == self.tray.translate_id {
+            if event.id == self.tray.open_panel_id {
+                self.open_panel(None);
+            } else if event.id == self.tray.translate_id {
                 self.start_translation(RefreshTrigger::Manual);
             } else if event.id == self.tray.hide_id {
                 self.dismiss();
             } else if event.id == self.tray.auto_refresh_id {
-                self.on_toggle_auto_refresh();
+                self.apply_auto_refresh(self.tray.is_auto_refresh_enabled());
             } else if event.id == self.tray.install_components_id {
-                setup::ensure_ocr_interactive(pipeline::OCR_LANGUAGE, true);
+                setup::ensure_ocr_interactive(
+                    pipeline::OCR_LANGUAGE,
+                    self.overlay.notify_handle(),
+                    true,
+                );
             } else if event.id == self.tray.download_model_id {
                 models::prompt_and_download_async(self.overlay.notify_handle(), true);
             } else if event.id == self.tray.quit_id {
@@ -252,17 +323,89 @@ impl App {
             }
         }
 
-        // Tepsi fare olaylarını kullanmıyoruz ama kanalın büyümemesi için boşaltıyoruz.
-        while TrayIconEvent::receiver().try_recv().is_ok() {}
+        // Tepsi simgesine sol tıklama veya çift tıklama kontrol panelini açar.
+        while let Ok(event) = TrayIconEvent::receiver().try_recv() {
+            match event {
+                TrayIconEvent::Click {
+                    button: MouseButton::Left,
+                    button_state: MouseButtonState::Up,
+                    ..
+                }
+                | TrayIconEvent::DoubleClick {
+                    button: MouseButton::Left,
+                    ..
+                } => self.open_panel(None),
+                _ => {}
+            }
+        }
+
+        while let Ok(action) = self.ui_rx.try_recv() {
+            self.handle_ui_action(action);
+        }
 
         while let Ok(result) = self.job_rx.try_recv() {
             self.finish_translation(result);
         }
     }
 
+    fn handle_ui_action(&mut self, action: UiAction) {
+        match action {
+            UiAction::InstallOcr => {
+                setup::ensure_ocr_interactive(
+                    pipeline::OCR_LANGUAGE,
+                    self.overlay.notify_handle(),
+                    true,
+                );
+            }
+            UiAction::DownloadModel => {
+                models::prompt_and_download_async(self.overlay.notify_handle(), true);
+            }
+            UiAction::TranslateNow => {
+                self.start_translation(RefreshTrigger::Manual);
+            }
+            UiAction::SetHotkey(spec) => {
+                if let Ok(new_hk) = config::parse_hotkey(&spec) {
+                    let _ = self.hotkeys.unregister(self.hk_translate);
+                    match self.hotkeys.register(new_hk) {
+                        Ok(()) => {
+                            self.hk_translate = new_hk;
+                            self.config.hotkey = spec;
+                            let _ = self.config.save();
+                            self.tray.refresh_status(
+                                models::is_model_installed(),
+                                &self.config.hotkey,
+                            );
+                        }
+                        Err(err) => {
+                            // Eski kısayolu geri yükle.
+                            let _ = self.hotkeys.register(self.hk_translate);
+                            show_message(
+                                &format!("'{spec}' kısayolu kaydedilemedi: {err}"),
+                                true,
+                            );
+                        }
+                    }
+                    self.refresh_panel();
+                }
+            }
+            UiAction::SetAutoRefresh(enabled) => {
+                self.tray.set_auto_refresh_checked(enabled);
+                self.apply_auto_refresh(enabled);
+            }
+            UiAction::SetOverlayAlpha(alpha) => {
+                self.config.overlay_alpha = alpha;
+                let _ = self.config.save();
+            }
+            UiAction::SetMinFontPx(px) => {
+                self.config.min_font_px = px;
+                let _ = self.config.save();
+            }
+        }
+    }
+
     /// Kaydırma başladığında eski kutuları anında gizle ve 500 ms debounce başlat.
     fn on_mouse_scroll(&mut self) {
-        if !self.session_active || !self.auto_refresh_enabled {
+        if !self.session_active || !self.config.auto_refresh {
             return;
         }
         self.overlay.hide_visual_only();
@@ -272,7 +415,7 @@ impl App {
 
     /// Tıklamada 800 ms debounce başlat (ardışık tıklamalarda zamanlayıcı sıfırlanır).
     fn on_mouse_click(&mut self) {
-        if !self.session_active || !self.auto_refresh_enabled {
+        if !self.session_active || !self.config.auto_refresh {
             return;
         }
         // Zaten scroll yüzünden gizlenmişse scroll önceliğini koru.
@@ -287,16 +430,17 @@ impl App {
         let Some(trigger) = self.pending_refresh.take() else {
             return;
         };
-        if !self.session_active || !self.auto_refresh_enabled {
+        if !self.session_active || !self.config.auto_refresh {
             return;
         }
         self.start_translation(trigger);
     }
 
-    fn on_toggle_auto_refresh(&mut self) {
-        self.auto_refresh_enabled = self.tray.is_auto_refresh_enabled();
-        log!("otomatik yenileme: {}", self.auto_refresh_enabled);
-        if self.auto_refresh_enabled {
+    fn apply_auto_refresh(&mut self, enabled: bool) {
+        self.config.auto_refresh = enabled;
+        let _ = self.config.save();
+        log!("otomatik yenileme: {}", enabled);
+        if enabled {
             if self.session_active {
                 if let Err(err) = self.mouse_watcher.enable(self.overlay.notify_handle()) {
                     diagnostics::log_error("mouse_hook::enable", &err);
@@ -308,6 +452,7 @@ impl App {
             self.queued_refresh = None;
             self.mouse_watcher.disable();
         }
+        self.refresh_panel();
     }
 
     fn arm_refresh_timer(&self, delay_ms: u32) {
@@ -340,11 +485,18 @@ impl App {
             self.cancel_refresh_timer();
             self.pending_refresh = None;
             self.queued_refresh = None;
+            if let Some(panel) = self.panel.as_mut() {
+                panel.hide();
+            }
         }
 
         if !setup::is_ocr_ready(pipeline::OCR_LANGUAGE) {
             if trigger == RefreshTrigger::Manual {
-                setup::ensure_ocr_interactive(pipeline::OCR_LANGUAGE, false);
+                setup::ensure_ocr_interactive(
+                    pipeline::OCR_LANGUAGE,
+                    self.overlay.notify_handle(),
+                    false,
+                );
             }
             return;
         }
@@ -435,11 +587,11 @@ impl App {
                         self.set_dismiss_hotkey(false);
                     }
                 } else {
-                    match self.overlay.show(area, &blocks) {
+                    match self.overlay.show(area, &blocks, self.config.overlay_style()) {
                         Ok(()) => {
                             self.session_active = true;
                             self.set_dismiss_hotkey(true);
-                            if self.auto_refresh_enabled {
+                            if self.config.auto_refresh {
                                 if let Err(err) =
                                     self.mouse_watcher.enable(self.overlay.notify_handle())
                                 {
@@ -464,7 +616,7 @@ impl App {
 
         // Bu iş sürerken yeni bir kaydırma/tıklama geldiyse şimdi güvenle çalıştır.
         if let Some(next_trigger) = self.queued_refresh.take() {
-            if self.session_active && self.auto_refresh_enabled {
+            if self.session_active && self.config.auto_refresh {
                 self.start_translation(next_trigger);
             }
         }

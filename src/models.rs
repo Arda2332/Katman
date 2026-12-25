@@ -23,7 +23,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     MB_YESNO,
 };
 
-use crate::overlay::WM_KATMAN_MODEL_READY;
+use crate::overlay::{WM_KATMAN_MODEL_READY, WM_KATMAN_STATUS_CHANGED};
 
 /// Konsol penceresi açmadan `curl.exe` çalıştırmak için Win32 bayrağı.
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -120,10 +120,12 @@ pub fn prompt_and_download_async(notify_hwnd: isize, notify_if_ready: bool) {
         return;
     }
 
+    notify_status(notify_hwnd);
+
     let spawn_res = thread::Builder::new()
         .name("katman-model-download".into())
         .spawn(move || {
-            let _guard = DownloadGuard;
+            let _guard = DownloadGuard(notify_hwnd);
             match download_all_files() {
                 Ok(dir) => {
                     unsafe {
@@ -159,6 +161,7 @@ pub fn prompt_and_download_async(notify_hwnd: isize, notify_if_ready: bool) {
 
     if let Err(err) = spawn_res {
         DOWNLOAD_IN_PROGRESS.store(false, Ordering::Release);
+        notify_status(notify_hwnd);
         show_box(
             &format!("İndirme iş parçacığı başlatılamadı: {err}"),
             MB_OK | MB_ICONERROR,
@@ -166,11 +169,25 @@ pub fn prompt_and_download_async(notify_hwnd: isize, notify_if_ready: bool) {
     }
 }
 
-struct DownloadGuard;
+struct DownloadGuard(isize);
 
 impl Drop for DownloadGuard {
     fn drop(&mut self) {
         DOWNLOAD_IN_PROGRESS.store(false, Ordering::Release);
+        notify_status(self.0);
+    }
+}
+
+fn notify_status(notify_hwnd: isize) {
+    if notify_hwnd != 0 {
+        unsafe {
+            let _ = PostMessageW(
+                HWND(notify_hwnd as *mut c_void),
+                WM_KATMAN_STATUS_CHANGED,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
     }
 }
 
