@@ -29,12 +29,9 @@ use crate::pipeline::OCR_LANGUAGE;
 use crate::setup;
 use crate::translator::{self, TranslationOrigin};
 
-/// `.exe` yanındaki `katman_crash.log` yolunu döndürür.
+/// Aktif veri dizinindeki `katman_crash.log` yolunu döndürür.
 pub fn crash_log_path() -> PathBuf {
-    std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.join("katman_crash.log")))
-        .unwrap_or_else(|| PathBuf::from("katman_crash.log"))
+    crate::config::data_dir().join("katman_crash.log")
 }
 
 /// Tüm iş parçacıkları için global panic kancasını kurar.

@@ -1,11 +1,12 @@
-//! Taşınabilir (portable) kullanıcı ayarları (`katman_config.json`).
+//! Kullanıcı ayarları (`katman_config.json`) ve veri dizini yönetimi.
 //!
-//! Dosya `.exe`'nin hemen yanında saklanır; klasör başka bir bilgisayara
-//! taşındığında tüm ayarlar (kısayol, otomatik yenileme, overlay opaklığı ve
-//! minimum yazı boyutu) olduğu gibi korunur.
+//! - **Portable Mod:** `.exe` yanında `portable.flag` dosyası varsa tüm ayarlar,
+//!   modeller ve günlükler `.exe` klasöründe saklanır.
+//! - **Kurulumlu Mod:** `portable.flag` yoksa `%LOCALAPPDATA%\Katman\` altında
+//!   otomatik oluşturulup saklanır (`Program Files` yazma kısıtı olmadan).
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
@@ -20,6 +21,44 @@ pub const MAX_FONT_PX_LIMIT: u8 = 24;
 pub const DEFAULT_MIN_FONT_PX: u8 = 14;
 
 pub const DEFAULT_HOTKEY: &str = "Ctrl+Alt+T";
+pub const PORTABLE_FLAG_FILE: &str = "portable.flag";
+
+/// Uygulama Portable Mod'da mı çalışıyor (`.exe` yanında `portable.flag` var mı)?
+pub fn is_portable_mode() -> bool {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join(PORTABLE_FLAG_FILE).is_file()))
+        .unwrap_or(false)
+}
+
+/// Uygulama veri dizinini döndürür:
+/// - `portable.flag` varsa: `.exe` klasörü (Portable Mod).
+/// - `portable.flag` yoksa: `%LOCALAPPDATA%\Katman\` (Kurulumlu Mod, otomatik oluşturulur).
+pub fn data_dir() -> PathBuf {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(PathBuf::from));
+    let local_app_data = std::env::var_os("LOCALAPPDATA")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let dir = resolve_data_dir(exe_dir.as_deref(), local_app_data.as_deref());
+    let _ = fs::create_dir_all(&dir);
+    dir
+}
+
+fn resolve_data_dir(exe_dir: Option<&Path>, local_app_data: Option<&Path>) -> PathBuf {
+    if let Some(dir) = exe_dir {
+        if dir.join(PORTABLE_FLAG_FILE).is_file() {
+            return dir.to_path_buf();
+        }
+    }
+    if let Some(local) = local_app_data {
+        return local.join("Katman");
+    }
+    exe_dir
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
 
 /// `katman_config.json` şeması. Eksik alanlar otomatik olarak varsayılanla dolar.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -45,12 +84,9 @@ impl Default for Config {
 }
 
 impl Config {
-    /// `.exe` yanındaki `katman_config.json` yolunu döndürür.
+    /// Aktif modun (Portable veya Kurulumlu) `katman_config.json` yolunu döndürür.
     pub fn file_path() -> PathBuf {
-        std::env::current_exe()
-            .ok()
-            .and_then(|p| p.parent().map(|d| d.join("katman_config.json")))
-            .unwrap_or_else(|| PathBuf::from("katman_config.json"))
+        data_dir().join("katman_config.json")
     }
 
     /// Diskten ayarları yükler; dosya yoksa veya bozuksa güvenli varsayılanları döner.
@@ -64,9 +100,13 @@ impl Config {
         cfg
     }
 
-    /// Ayarları okunaklı JSON biçiminde `.exe` yanına kaydeder.
+    /// Ayarları okunaklı JSON biçiminde aktif veri dizinine kaydeder.
     pub fn save(&self) -> Result<()> {
         let path = Self::file_path();
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("Veri klasörü oluşturulamadı: {}", parent.display()))?;
+        }
         let json = serde_json::to_string_pretty(self).context("Ayarlar JSON'a dönüştürülemedi")?;
         fs::write(&path, json)
             .with_context(|| format!("Ayarlar dosyaya yazılamadı: {}", path.display()))
@@ -235,5 +275,25 @@ mod tests {
             vk_to_hotkey_string(0x78, false, false, false).as_deref(),
             Some("F9")
         );
+    }
+
+    #[test]
+    fn data_dir_respects_portable_flag() {
+        let tmp = std::env::temp_dir().join("katman_test_data_dir");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let fake_local = PathBuf::from(r"C:\Users\Test\AppData\Local");
+
+        // portable.flag yoksa kurulumlu mod -> %LOCALAPPDATA%\Katman
+        assert_eq!(
+            resolve_data_dir(Some(&tmp), Some(&fake_local)),
+            fake_local.join("Katman")
+        );
+
+        // portable.flag varsa portable mod -> .exe klasörü
+        fs::write(tmp.join(PORTABLE_FLAG_FILE), b"").unwrap();
+        assert_eq!(resolve_data_dir(Some(&tmp), Some(&fake_local)), tmp);
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

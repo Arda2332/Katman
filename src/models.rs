@@ -46,13 +46,9 @@ pub const REQUIRED_FILES: &[&str] = &[
 
 static DOWNLOAD_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 
-/// `.exe` yanındaki `models/opus-mt-en-tr` yolunu döndürür.
+/// Aktif veri dizinindeki `models/opus-mt-en-tr` yolunu döndürür.
 pub fn model_dir() -> Result<PathBuf> {
-    let exe = std::env::current_exe().context("Uygulama yolu alınamadı")?;
-    let root = exe
-        .parent()
-        .context("Uygulama klasörü belirlenemedi")?;
-    Ok(root.join("models").join(MODEL_SUBDIR))
+    Ok(crate::config::data_dir().join("models").join(MODEL_SUBDIR))
 }
 
 /// Tüm gerekli ONNX ve tokenizer dosyaları yerinde ve boş değilse `true` döner.

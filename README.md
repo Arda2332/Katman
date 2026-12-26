@@ -1,101 +1,128 @@
+<div align="center">
+
+<img src="assets/icon.png" alt="Katman Logo" width="128" height="128" />
+
 # Katman
 
-> Windows 11 için ultra hafif, **%100 çevrimdışı**, tıklamaları arkaya geçiren (click-through) **anlık ekran çeviri katmanı**.
+**Windows 11 için %100 çevrimdışı, GPU kullanmayan, tıklamaları arkaya geçiren anlık ekran çeviri katmanı.**
 
-Katman sistem tepsisinde uyur. `Ctrl + Alt + T` tuşlarına bastığınızda ekranı yakalar, Windows'un yerleşik OCR motoruyla metni okur, İngilizce metinleri Türkçeye çevirir ve çevirileri **orijinal metnin tam üzerine** yarı saydam kutular olarak çizer. Overlay açıkken altındaki programı tıklamaya, kaydırmaya ve yazmaya kesintisiz devam edebilirsiniz. `Esc` ile katman kapanır ve bellek temizlenir.
+![Rust](https://img.shields.io/badge/Rust-1.81%2B-121316?style=flat-square&logo=rust&logoColor=FF5500)
+![Windows 11](https://img.shields.io/badge/Windows-11%20x64-121316?style=flat-square&logo=windows11&logoColor=F8FAFC)
+![License](https://img.shields.io/badge/Lisans-MIT-121316?style=flat-square&color=22C55E)
+![Offline](https://img.shields.io/badge/%25100-Çevrimdışı-121316?style=flat-square&color=FF5500)
+
+</div>
 
 ---
 
-## ✨ Özellikler
+## Öne Çıkan Özellikler
 
-- 🔒 **%100 yerel:** API yok, internet yok, uzak sunucu yok, telemetri yok.
-- 🪶 **Ultra hafif:** Yerel LLM veya GPU yükü yok. Blender gibi uygulamalar GPU'yu %100 kullanırken bile arka planda sıfıra yakın kaynakla bekler.
-- 🖱️ **Click-through overlay:** `WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST` — tıklamalar doğrudan arkadaki programa gider.
-- 👁️ **Yerleşik OCR:** Ek model indirmeden `Windows.Media.Ocr` API'si.
-- 🧩 **Genişletilebilir çeviri:** `Translator` trait'i sayesinde sözlük, FST/SQLite veya CPU üzerinde INT8 NMT modeli takılabilir.
-- 📦 **Tek `.exe`:** Rust ile derlenmiş, kurulum gerektirmeyen tek çalıştırılabilir dosya.
+- **%100 Yerel ve Çevrimdışı:** Bulut sunucu, API anahtarı, abonelik veya telemetri yoktur. Tüm OCR ve çeviri işlemleri cihazınızda gerçekleşir.
+- **Sıfır GPU Yükü:** Ekran okuma için yerleşik **Windows.Media.Ocr (WinRT)**, cümle çevirisi için yalnızca hafif **CPU ONNX (OPUS-MT INT8)** + dahili hızlı sözlük kullanır. Oyunlarda, Blender/Premiere gibi render araçlarında ve GPU yoğun işlerde darboğaz yaratmaz.
+- **Kesintisiz Click-Through Katman:** Çeviri kutuları açıkken alttaki uygulamaya tıklamaya, kaydırmaya ve yazmaya devam edebilirsiniz.
+- **Akıllı Otomatik Yenileme:** Düşük seviyeli fare kancası (`WH_MOUSE_LL`) ile sayfayı kaydırınca `500 ms`, tıklayınca `800 ms` sonra değişen ekran içeriğini otomatik günceller.
+- **Sıfır Boşta Tüketim:** `Esc` ile katman kapatıldığında bellekteki tamponlar ve model önbelleği serbest bırakılır; kontrol paneli tepsiye gizlendiğinde çizim durur (`~%0 CPU`).
+- **Endüstriyel Minimalizm Kontrol Paneli:** Saf Rust + Win32 ile çizilmiş, sıfır bulanıklıkta, mat karbon & sinyal turuncusu donanım estetiğinde kontrol paneli ve tam klavye gezinimi.
 
-## ⌨️ Kısayollar
+---
 
-| Kısayol            | İşlev                                              |
-|--------------------|----------------------------------------------------|
-| `Ctrl + Alt + T`   | Ekranı yakala → oku → çevir → göster / güncelle    |
-| `Esc`              | Overlay'i gizle ve belleği temizle                 |
-| Tepsi menüsü       | Çıkış                                              |
+## İndirme ve Kurulum
 
-## 🏗️ Mimari
+En güncel sürümü [**GitHub Releases**](https://github.com/Arda2332/Katman/releases/latest) sayfasından indirebilirsiniz.
 
-```
-src/
-├── main.rs        # Giriş noktası, global kısayollar, Win32 mesaj döngüsü
-├── capture.rs     # Ekran görüntüsünü doğrudan RAM'e alma (GDI, diske yazmadan)
-├── gdi.rs         # GDI kaynakları (DC, DIB, font, fırça) için RAII sarmalayıcılar
-├── ocr.rs         # Windows.Media.Ocr ile metin + (x, y, w, h) koordinatları
-├── translator.rs  # Translator trait'i, önbellek, sözlük + hibrit NMT yönlendirmesi
-├── nmt.rs         # CPU tabanlı yerel ONNX NMT motoru (ort, 2-4 çekirdek, GPU'suz)
-├── spm.rs         # Saf Rust SentencePiece (.spm) + vocab.json tokenizer
-├── models.rs      # Taşınabilir models/ klasörü yönetimi ve tek tıkla model indirme
-├── overlay.rs     # Çerçevesiz, şeffaf, her zaman üstte, click-through pencere
-├── pipeline.rs    # Arka plan işçi iş parçacığı (yakala → OCR → çevir)
-├── setup.rs       # Eksik Windows OCR paketini algılama ve tek tıkla (UAC) kurma
-└── tray.rs        # Sistem tepsisi simgesi ve menüsü
-data/
-└── en_tr.txt      # .exe içine gömülen EN→TR arayüz ve teknik terimler sözlüğü
-```
+### 1. Kurulumlu Sürüm (Önerilen) — `Katman-v1.0.0-Setup-x64.exe`
+- Standart Windows kurulum sihirbazı ile `Program Files\Katman` dizinine kurulur.
+- Masaüstü kısayolu, Başlat Menüsü kısayolu ve isteğe bağlı **Windows ile başlat** seçeneği sunar.
+- Ayarlar (`katman_config.json`) ve indirilen çeviri modeli (`models/`) yetki sorunu olmadan `%LOCALAPPDATA%\Katman\` altında saklanır.
+- Program Ekle/Kaldır üzerinden kaldırırken indirilen model ve ayarları da temizleme seçeneği sunar.
 
-```
-Ctrl+Alt+T ─► capture ─► ocr ─► translator ─► overlay
-                (RAM)   (WinRT)   (cache)    (layered window)
-Esc ────────► overlay gizlenir, tamponlar serbest bırakılır
-```
+### 2. Portable (Taşınabilir) Sürüm — `Katman-v1.0.0-Portable-x64.zip`
+- Kurulum gerektirmez; `.zip` arşivini dilediğiniz klasöre çıkarıp `katman.exe` dosyasını çalıştırmanız yeterlidir.
+- Yanındaki `portable.flag` dosyası sayesinde tüm ayarlar ve indirilen modeller doğrudan `.exe` klasöründe saklanır; USB bellekle başka bir Windows 11 bilgisayara taşıyabilirsiniz.
 
-## 📋 Gereksinimler
+---
 
-- **Windows 10 (1809+) / Windows 11**
-- **Rust** (stable, 1.80+) — <https://rustup.rs>
-- MSVC derleme araçları (Visual Studio Build Tools, "Desktop development with C++")
-- **İngilizce OCR dil paketi** (Windows.Media.Ocr için)
+## Kullanım ve Kısayollar
 
-İngilizce OCR desteğini kontrol etmek / kurmak için (PowerShell, **yönetici**):
+1. **İlk Açılış Kurulumu:** Uygulama ilk kez açıldığında kontrol paneli **Durum & Kurulum** sekmesinde açılır:
+   - **Windows OCR Paketi (`en-US`):** Eksikse tek tıkla (**Kur (UAC)**) sistem dil paketi yüklenir.
+   - **Yerel Çeviri Modeli (OPUS-MT INT8, ~340 MB):** İsteğe bağlı olarak tek tıkla arka planda indirilir. İndirilmeden önce de dahili hızlı sözlük motoru anında çalışır.
+2. **Varsayılan Kısayollar:**
+
+| Kısayol | İşlev |
+| :--- | :--- |
+| `Ctrl + Alt + T` | Aktif monitörü yakalar, metinleri okur ve Türkçe çeviri katmanını gösterir |
+| `Esc` | Çeviri katmanını kapatır, fare kancasını kaldırır ve belleği serbest bırakır |
+
+3. **Ayarlar:** Sistem tepsisindeki Katman simgesine tıklayarak kısayolu değiştirebilir, otomatik yenilemeyi açıp kapatabilir, çeviri kutusu opaklığını (`%65–%100`) ve minimum yazı boyutunu (`11–24 px`) özelleştirebilirsiniz.
+
+---
+
+## Ekran Görüntüleri
+
+<!-- Kendi ekran görüntülerinizi docs/screenshots/ klasörüne ekleyip aşağıdaki yorumları açabilirsiniz. -->
+<!--
+| Kontrol Paneli (Durum & Kurulum) | Anlık Çeviri Katmanı |
+| :---: | :---: |
+| ![Kontrol Paneli](docs/screenshots/panel-status.png) | ![Çeviri Katmanı](docs/screenshots/overlay-demo.png) |
+-->
+
+> Ekran görüntüleri `docs/screenshots/` dizinine eklenecektir.
+
+---
+
+## Kaynaktan Derleme
+
+### Gereksinimler
+- Windows 11 (x64)
+- [Rust 1.81+](https://rustup.rs/) (MSVC toolchain)
+- Visual Studio Build Tools (C++ masaüstü geliştirme araçları)
+
+### Derleme Komutları
 
 ```powershell
-# Yüklü OCR dillerini listele
-Get-WindowsCapability -Online | Where-Object { $_.Name -like 'Language.OCR*' }
-
-# İngilizce (ABD) OCR paketini kur
-Add-WindowsCapability -Online -Name "Language.OCR~~~en-US~0.0.1.0"
-```
-
-## 🚀 Kurulum ve Derleme
-
-```powershell
-git clone https://github.com/<kullanici>/Katman.git
+git clone https://github.com/Arda2332/Katman.git
 cd Katman
+
+# Birim testleri ve statik analiz
+cargo test
+cargo clippy --all-targets -- -D warnings
+
+# Optimize tek dosya release derlemesi
 cargo build --release
 ```
 
-Çıktı: `target\release\katman.exe` — çalıştırın, simge sistem tepsisine yerleşir.
+Derlenen ikili dosya `target\release\katman.exe` konumunda oluşturulur.
 
-## 🗺️ Yol Haritası
+### Proje Yapısı
 
-- [x] **Aşama 1:** Proje iskeleti ve açık kaynak dosyaları
-- [x] **Aşama 2:** Çekirdek MVP (capture, ocr, translator, overlay, main)
-- [x] **Aşama 3:** Release derleme, test ve dil paketi kontrolü
-- [x] **Adım 4A:** Otomatik `en-US` OCR kurulumu (`setup.rs`), genişletilmiş sözlük ve yarı-çeviri koruması
-- [x] **Adım 4B:** CPU üzerinde portable ONNX NMT (`ort`) + tepsi menüsünden tek tıkla model indirme
-- [ ] **V2:** Çoklu monitör ve DPI iyileştirmeleri, yapılandırılabilir kısayollar
+```text
+Katman/
+├── assets/             # Uygulama logosu (icon.png) ve çoklu çözünürlüklü ikon (katman.ico)
+├── data/               # Gömülü hızlı EN→TR sözlük verisi
+├── installer/          # Inno Setup (katman.iss) Windows kurulum betiği
+├── src/
+│   ├── capture.rs      # Ekran yakalama ve piksel parmak izi
+│   ├── config.rs       # Portable / Kurulumlu veri dizini ve ayar yönetimi
+│   ├── diagnostics.rs  # Çökme günlüğü ve --self-test akışı
+│   ├── gdi.rs          # RAII GDI, ClearType font ve WIC ikon çözücü yardımcıları
+│   ├── main.rs         # Win32 mesaj döngüsü, kısayol ve oturum koordinasyonu
+│   ├── models.rs       # OPUS-MT INT8 model yönetimi ve arka plan indirici
+│   ├── mouse_hook.rs   # Düşük seviyeli WH_MOUSE_LL otomatik yenileme kancası
+│   ├── nmt.rs          # CPU tabanlı yerel ONNX NMT çıkarım motoru
+│   ├── ocr.rs          # Windows.Media.Ocr (WinRT) metin okuyucu
+│   ├── overlay.rs      # Click-through katman penceresi ve çizim motoru
+│   ├── pipeline.rs     # Arka plan yakalama → OCR → çeviri iş hattı
+│   ├── setup.rs        # Windows OCR dil paketi kontrolü ve tek tık kurulum
+│   ├── spm.rs          # Saf Rust SentencePiece Unigram tokenizer
+│   ├── translator.rs   # Hibrit çevirmen (sözlük + ONNX NMT + önbellek)
+│   ├── tray.rs         # Sistem tepsisi simgesi ve bağlam menüsü
+│   └── ui.rs           # Endüstriyel Minimalizm kontrol paneli arayüzü
+└── build.rs            # Windows .exe ikon kaynağı gömme betiği
+```
 
-## 🤝 Katkı
+---
 
-Katkılar memnuniyetle karşılanır!
+## Lisans
 
-1. Depoyu fork'layın ve bir dal açın: `git checkout -b feat/harika-ozellik`
-2. Kodu biçimlendirin ve denetleyin: `cargo fmt` ve `cargo clippy -- -D warnings`
-3. [Conventional Commits](https://www.conventionalcommits.org/) kullanın (`feat:`, `fix:`, `chore:`, `docs:` …)
-4. Pull Request açın.
-
-**Temel ilke:** Katman'a ağ erişimi, telemetri veya GPU kullanan bağımlılıklar eklenmez.
-
-## 📄 Lisans
-
-[MIT](LICENSE) © 2026 Katman Contributors
+Bu proje [MIT Lisansı](LICENSE) altında açık kaynak olarak sunulmaktadır.
